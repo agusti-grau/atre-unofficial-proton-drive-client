@@ -634,6 +634,14 @@ impl ApiClient {
     /// Perform an authenticated GET to a path under `BASE_URL`.
     ///
     /// Automatically refreshes the access token on 401 and retries once.
+    /// Authenticated GET returning the raw response body.
+    ///
+    /// Diagnostic escape hatch (used by the live F0 probe) for inspecting
+    /// endpoints whose typed response shape is not yet trusted.
+    pub async fn raw_get(&self, path: &str) -> Result<String> {
+        self.authed_get(path).await
+    }
+
     async fn authed_get(&self, path: &str) -> Result<String> {
         let session = self.require_session()?;
         let resp = self
