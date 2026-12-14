@@ -1,0 +1,71 @@
+// Generates a Proton Drive file-content vector with gopenpgp, using exactly
+// the calls of Proton-API-Bridge / go-proton-api:
+//   node key:   helper.GenerateKey("Drive key","noreply@protonmail.com",pass,"x25519",0)
+//   key packet: nodeKR.EncryptSessionKey(sk)            -> ContentKeyPacket (base64)
+//   key sig:    nodeKR.SignDetached(PlainMessage(sk.Key)) -> ContentKeyPacketSignature
+//   block:      sk.Encrypt(PlainMessage(chunk))           -> block body
+//   block sig:  addrKR.SignDetachedEncrypted(chunk, nodeKR) -> EncSignature
+//   hash:       base64(sha256(block body))
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+
+	"github.com/ProtonMail/gopenpgp/v2/crypto"
+	"github.com/ProtonMail/gopenpgp/v2/helper"
+)
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func main() {
+	nodePass := "bm9kZS1wYXNzcGhyYXNlLWZvci10ZXN0cy0xMjM0NTY="
+	nodeArm := must(helper.GenerateKey("Drive key", "noreply@protonmail.com", []byte(nodePass), "x25519", 0))
+	nodeKey := must(must(crypto.NewKeyFromArmored(nodeArm)).Unlock([]byte(nodePass)))
+	nodeKR := must(crypto.NewKeyRing(nodeKey))
+
+	addrPass := "address-pass"
+	addrArm := must(helper.GenerateKey("Me", "me@proton.me", []byte(addrPass), "x25519", 0))
+	addrKey := must(must(crypto.NewKeyFromArmored(addrArm)).Unlock([]byte(addrPass)))
+	addrKR := must(crypto.NewKeyRing(addrKey))
+	addrPub := must(addrKey.GetArmoredPublicKey())
+
+	sk := must(crypto.GenerateSessionKey())
+	kp := must(nodeKR.EncryptSessionKey(sk))
+	kpSig := must(must(nodeKR.SignDetached(crypto.NewPlainMessage(sk.Key))).GetArmored())
+
+	chunks := [][]byte{[]byte("Hello from the first block of a Proton Drive file.\n"), []byte("second block \x00\x01\x02 binary ok")}
+	type blk struct {
+		Index        int
+		Data         string
+		Hash         string
+		EncSignature string
+	}
+	var blocks []blk
+	all := []byte{}
+	for i, c := range chunks {
+		pm := crypto.NewPlainMessage(c)
+		enc := must(sk.Encrypt(pm))
+		sig := must(must(addrKR.SignDetachedEncrypted(pm, nodeKR)).GetArmored())
+		h := sha256.Sum256(enc)
+		blocks = append(blocks, blk{i + 1, base64.StdEncoding.EncodeToString(enc), base64.StdEncoding.EncodeToString(h[:]), sig})
+		all = append(all, c...)
+	}
+	ph := sha256.Sum256(all)
+	out := map[string]any{
+		"NodeKey": nodeArm, "NodePassphrase": nodePass,
+		"AddressPublicKey": addrPub,
+		"ContentKeyPacket": base64.StdEncoding.EncodeToString(kp), "ContentKeyPacketSignature": kpSig,
+		"SessionKeyHex": hex.EncodeToString(sk.Key), "SessionKeyAlgo": sk.Algo,
+		"Blocks": blocks, "PlaintextSHA256": hex.EncodeToString(ph[:]),
+	}
+	json.NewEncoder(os.Stdout).Encode(out)
+}

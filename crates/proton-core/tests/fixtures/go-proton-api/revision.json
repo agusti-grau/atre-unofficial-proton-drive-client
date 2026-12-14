@@ -1,0 +1,23 @@
+{
+  "Code": 1000,
+  "Revision": {
+    "ID": "rev-id",
+    "CreateTime": 1700000000,
+    "Size": 12,
+    "ManifestSignature": "-----BEGIN PGP SIGNATURE-----",
+    "SignatureEmail": "me@proton.me",
+    "State": 1,
+    "Thumbnail": 0,
+    "ThumbnailHash": "",
+    "Blocks": [
+      {
+        "Index": 1,
+        "BareURL": "https://storage/block",
+        "Token": "tok",
+        "Hash": "aGFzaA==",
+        "EncSignature": "-----BEGIN PGP MESSAGE-----",
+        "SignatureEmail": "me@proton.me"
+      }
+    ]
+  }
+}

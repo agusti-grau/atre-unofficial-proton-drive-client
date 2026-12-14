@@ -1,0 +1,45 @@
+// Dumps go-proton-api structs as JSON so the Rust types can be checked
+// against the exact field names the official client uses.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	proton "github.com/ProtonMail/go-proton-api"
+)
+
+func dump(dir, name string, v any) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".json"), b, 0o644); err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	dir := os.Args[1]
+	max := int64(5368709120)
+	rev := proton.RevisionMetadata{ID: "rev-id", CreateTime: 1700000000, Size: 12, ManifestSignature: "-----BEGIN PGP SIGNATURE-----", SignatureEmail: "me@proton.me", State: proton.RevisionStateActive, Thumbnail: false, ThumbnailHash: ""}
+
+	dump(dir, "volume", map[string]any{"Code": 1000, "Volumes": []proton.Volume{{VolumeID: "vol-id", CreationTime: 1, ModifyTime: 2, MaxSpace: &max, UsedSpace: 3, State: proton.VolumeStateActive, Share: proton.VolumeShare{ShareID: "share-id", LinkID: "root-link-id"}}}})
+	meta := proton.ShareMetadata{ShareID: "share-id", LinkID: "root-link-id", VolumeID: "vol-id", Type: proton.ShareTypeMain, State: proton.ShareStateActive, CreationTime: 1, ModifyTime: 2, Creator: "me@proton.me", Flags: proton.PrimaryShare}
+	dump(dir, "shares", map[string]any{"Code": 1000, "Shares": []proton.ShareMetadata{meta}})
+	dump(dir, "share", map[string]any{"Code": 1000, "Share": nil, "_flat": proton.Share{ShareMetadata: meta, AddressID: "addr-id", AddressKeyID: "addr-key-id", Key: "-----BEGIN PGP PRIVATE KEY BLOCK-----", Passphrase: "-----BEGIN PGP MESSAGE-----", PassphraseSignature: "-----BEGIN PGP SIGNATURE-----"}})
+	file := proton.Link{LinkID: "file-link-id", ParentLinkID: "root-link-id", Type: proton.LinkTypeFile, Name: "-----BEGIN PGP MESSAGE-----", Hash: "abc", Size: 12, State: proton.LinkStateActive, MIMEType: "text/plain", CreateTime: 1, ModifyTime: 2, ExpirationTime: 0, NodeKey: "-----BEGIN PGP PRIVATE KEY BLOCK-----", NodePassphrase: "-----BEGIN PGP MESSAGE-----", NodePassphraseSignature: "-----BEGIN PGP SIGNATURE-----", FileProperties: &proton.FileProperties{ContentKeyPacket: "wcBMA...", ContentKeyPacketSignature: "-----BEGIN PGP SIGNATURE-----", ActiveRevision: rev}}
+	folder := proton.Link{LinkID: "folder-link-id", ParentLinkID: "root-link-id", Type: proton.LinkTypeFolder, Name: "-----BEGIN PGP MESSAGE-----", Hash: "def", State: proton.LinkStateActive, MIMEType: "Folder", NodeKey: "k", NodePassphrase: "p", NodePassphraseSignature: "s", FolderProperties: &proton.FolderProperties{NodeHashKey: "-----BEGIN PGP MESSAGE-----"}}
+	dump(dir, "link_file", map[string]any{"Code": 1000, "Link": file})
+	dump(dir, "children", map[string]any{"Code": 1000, "Links": []proton.Link{file, folder}})
+	dump(dir, "revision", map[string]any{"Code": 1000, "Revision": proton.Revision{RevisionMetadata: rev, Blocks: []proton.Block{{Index: 1, BareURL: "https://storage/block", Token: "tok", Hash: "aGFzaA==", EncSignature: "-----BEGIN PGP MESSAGE-----", SignatureEmail: "me@proton.me"}}}})
+	dump(dir, "revisions", map[string]any{"Code": 1000, "Revisions": []proton.RevisionMetadata{rev}})
+	key := map[string]any{"ID": "addr-key-id", "PrivateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----", "Token": "-----BEGIN PGP MESSAGE-----", "Signature": "-----BEGIN PGP SIGNATURE-----", "Primary": proton.Bool(true), "Active": proton.Bool(true), "Flags": 3}
+	dump(dir, "addresses", map[string]any{"Code": 1000, "Addresses": []any{map[string]any{"ID": "addr-id", "Email": "me@proton.me", "Send": proton.Bool(true), "Receive": proton.Bool(true), "Status": 1, "Type": 1, "Order": 1, "DisplayName": "Me", "Keys": []any{key}}}})
+	userKey := map[string]any{"ID": "user-key-id", "PrivateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----", "Primary": proton.Bool(true), "Active": proton.Bool(true), "Flags": 3}
+	dump(dir, "user", map[string]any{"Code": 1000, "User": map[string]any{"ID": "user-id", "Name": "me", "DisplayName": "Me", "Email": "me@proton.me", "Keys": []any{userKey}, "UsedSpace": 1, "MaxSpace": 2, "MaxUpload": 3}})
+	dump(dir, "salts", map[string]any{"Code": 1000, "KeySalts": proton.Salts{{ID: "user-key-id", KeySalt: "AAECAwQFBgcICQoLDA0ODw=="}}})
+	fmt.Println("ok")
+}

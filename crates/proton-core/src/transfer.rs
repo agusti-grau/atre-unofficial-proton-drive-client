@@ -270,6 +270,19 @@ impl TransferManager {
     }
 }
 
+// Helper extension for tests so we don't need to mutate system time.
+#[cfg(test)]
+impl TransferConfig {
+    fn minutes_until_next_window_at(
+        &self,
+        today: DayOfWeek,
+        hour: u32,
+        minute: u32,
+    ) -> Option<u32> {
+        self.minutes_until_next_window_from(today, hour, minute)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,18 +443,5 @@ mod tests {
             cfg.minutes_until_next_window_at(DayOfWeek::Tue, 7, 0),
             Some((6 * 24 + 15) * 60)
         );
-    }
-}
-
-// Helper extension for tests so we don't need to mutate system time.
-#[cfg(test)]
-impl TransferConfig {
-    fn minutes_until_next_window_at(
-        &self,
-        today: DayOfWeek,
-        hour: u32,
-        minute: u32,
-    ) -> Option<u32> {
-        self.minutes_until_next_window_from(today, hour, minute)
     }
 }

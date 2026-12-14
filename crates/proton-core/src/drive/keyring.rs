@@ -147,6 +147,33 @@ impl DriveKeyring {
         Ok(())
     }
 
+    /// Key material for `link_id`: from the keyring if already unlocked,
+    /// otherwise by decrypting `node_passphrase_armored` with `parent_id`'s
+    /// key — without inserting it (files do not need to stay in the ring).
+    ///
+    /// Returns `(armored_key, passphrase)`.
+    pub fn key_or_unlock(
+        &self,
+        link_id: &str,
+        parent_id: &str,
+        node_key_armored: &str,
+        node_passphrase_armored: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        if let Some(e) = self.keys.get(link_id) {
+            return Ok((e.armored_key.clone(), e.passphrase.clone()));
+        }
+        let parent = self
+            .keys
+            .get(parent_id)
+            .ok_or_else(|| Error::Crypto(format!("no key found for parent id '{parent_id}'")))?;
+        let pass = pgp_decrypt(
+            node_passphrase_armored,
+            &parent.armored_key,
+            &parent.passphrase,
+        )?;
+        Ok((node_key_armored.to_string(), pass))
+    }
+
     // ── Access ─────────────────────────────────────────────────────────────
 
     /// Borrow the key material for a given ID (share_id or link_id).

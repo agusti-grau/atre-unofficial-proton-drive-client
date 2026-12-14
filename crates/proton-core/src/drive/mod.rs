@@ -295,7 +295,7 @@ impl DriveClient {
     /// descends.  `visitor` receives the node and its plaintext name.
     ///
     /// Returns the populated `DriveKeyring` so callers can later decrypt
-    /// file content key packets (see [`crate::crypto::decrypt_session_key`]).
+    /// file content key packets (see [`crate::crypto::decrypt_content_session_key`]).
     pub async fn walk_decrypted<F>(
         &self,
         user_password: &str,

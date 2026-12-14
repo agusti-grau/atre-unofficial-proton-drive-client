@@ -1,0 +1,21 @@
+{
+  "Code": 1000,
+  "User": {
+    "DisplayName": "Me",
+    "Email": "me@proton.me",
+    "ID": "user-id",
+    "Keys": [
+      {
+        "Active": 1,
+        "Flags": 3,
+        "ID": "user-key-id",
+        "Primary": 1,
+        "PrivateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----"
+      }
+    ],
+    "MaxSpace": 2,
+    "MaxUpload": 3,
+    "Name": "me",
+    "UsedSpace": 1
+  }
+}

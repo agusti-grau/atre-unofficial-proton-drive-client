@@ -251,24 +251,13 @@ impl ApiClient {
 
     /// `GET /drive/shares/{id}` — fetch full share details (including keys).
     pub async fn get_share(&self, share_id: &str) -> Result<Share> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Resp {
-            code: i32,
-            share: Share,
-        }
-
+        // The share's fields sit at the top level of the response next to
+        // `Code` (go-proton-api embeds `Share` in its response struct).
         let text = self
             .authed_get(&format!("/drive/shares/{share_id}"))
             .await?;
-        let parsed: Resp = serde_json::from_str(&text)?;
-        if parsed.code != 1000 {
-            return Err(Error::Api {
-                code: parsed.code,
-                message: text,
-            });
-        }
-        Ok(parsed.share)
+        check_api_code(&text)?;
+        Ok(serde_json::from_str(&text)?)
     }
 
     /// `GET /drive/shares/{shareID}/links/{linkID}` — fetch a single link.
@@ -345,7 +334,7 @@ impl ApiClient {
 
         let text = self
             .authed_get(&format!(
-                "/drive/shares/{share_id}/links/{link_id}/revisions/{revision_id}"
+                "/drive/shares/{share_id}/files/{link_id}/revisions/{revision_id}"
             ))
             .await?;
         let parsed: Resp = serde_json::from_str(&text)?;
@@ -358,9 +347,17 @@ impl ApiClient {
         Ok(parsed.revision)
     }
 
-    /// Download a raw block from a pre-signed URL (no auth needed).
-    pub async fn download_block(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self.client.get(url).send().await.map_err(Error::Http)?;
+    /// Download one encrypted block: `GET <BareURL>` with header
+    /// `pm-storage-token: <Token>` (go-proton-api `GetBlock`).
+    pub async fn download_block(&self, bare_url: &str, token: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .client
+            .get(bare_url)
+            .header("pm-storage-token", token)
+            .send()
+            .await
+            .map_err(Error::Http)?;
+        let resp = resp.error_for_status().map_err(Error::Http)?;
         Ok(resp.bytes().await.map_err(Error::Http)?.to_vec())
     }
 

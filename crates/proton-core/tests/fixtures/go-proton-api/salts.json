@@ -1,0 +1,9 @@
+{
+  "Code": 1000,
+  "KeySalts": [
+    {
+      "ID": "user-key-id",
+      "KeySalt": "AAECAwQFBgcICQoLDA0ODw=="
+    }
+  ]
+}

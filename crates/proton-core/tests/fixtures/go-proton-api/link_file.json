@@ -1,0 +1,34 @@
+{
+  "Code": 1000,
+  "Link": {
+    "LinkID": "file-link-id",
+    "ParentLinkID": "root-link-id",
+    "Type": 2,
+    "Name": "-----BEGIN PGP MESSAGE-----",
+    "Hash": "abc",
+    "Size": 12,
+    "State": 1,
+    "MIMEType": "text/plain",
+    "CreateTime": 1,
+    "ModifyTime": 2,
+    "ExpirationTime": 0,
+    "NodeKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "NodePassphrase": "-----BEGIN PGP MESSAGE-----",
+    "NodePassphraseSignature": "-----BEGIN PGP SIGNATURE-----",
+    "FileProperties": {
+      "ContentKeyPacket": "wcBMA...",
+      "ContentKeyPacketSignature": "-----BEGIN PGP SIGNATURE-----",
+      "ActiveRevision": {
+        "ID": "rev-id",
+        "CreateTime": 1700000000,
+        "Size": 12,
+        "ManifestSignature": "-----BEGIN PGP SIGNATURE-----",
+        "SignatureEmail": "me@proton.me",
+        "State": 1,
+        "Thumbnail": 0,
+        "ThumbnailHash": ""
+      }
+    },
+    "FolderProperties": null
+  }
+}

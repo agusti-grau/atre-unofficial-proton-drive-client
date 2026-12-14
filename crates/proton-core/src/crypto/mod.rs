@@ -5,13 +5,15 @@
 //! - Encrypting each node-key passphrase with the parent node key.
 //! - Encrypting file/folder names with the parent node key.
 //!
-//! File content blocks use **AES-256-CBC** with a session key obtained by
-//! decrypting the link's `content_key_packet` (a base64-encoded OpenPGP
-//! PKESK packet) with the node's unlocked private key.
+//! File content (see [`decrypt_content_session_key`]): the link's
+//! `ContentKeyPacket` is a bare OpenPGP PKESK packet encrypted to the node
+//! key; each block is a bare SEIPD packet encrypted with that session key
+//! (gopenpgp `SessionKey.Encrypt`).  Verified against a gopenpgp vector in
+//! `tests/content_crypto_vector.rs`.
 
 use std::io::Cursor;
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pgp::composed::cleartext::CleartextSignedMessage;
 use pgp::composed::KeyType;
@@ -22,8 +24,179 @@ use rand::rngs::OsRng;
 
 use crate::{Error, Result};
 
-type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+
+// ── File content (Proton Drive blocks) ───────────────────────────────────
+
+/// The decrypted per-file session key (from `ContentKeyPacket`).
+#[derive(Clone)]
+pub struct ContentSessionKey(pgp::PlainSessionKey);
+
+impl std::fmt::Debug for ContentSessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContentSessionKey(<redacted>)")
+    }
+}
+
+impl ContentSessionKey {
+    /// Raw symmetric key bytes (what `ContentKeyPacketSignature` signs).
+    pub fn key_bytes(&self) -> &[u8] {
+        match &self.0 {
+            pgp::PlainSessionKey::V3_4 { key, .. } => key,
+            pgp::PlainSessionKey::V5 { key } => key,
+            pgp::PlainSessionKey::V6 { key } => key,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn tamper_for_test(&mut self) {
+        if let pgp::PlainSessionKey::V3_4 { key, .. } = &mut self.0 {
+            key[0] ^= 0xff;
+        }
+    }
+}
+
+/// Decrypt a file's `ContentKeyPacket` (base64 PKESK) with its node key.
+///
+/// Equivalent of gopenpgp `nodeKR.DecryptSessionKey(packet)`.
+pub fn decrypt_content_session_key(
+    b64_key_packet: &str,
+    node_armored_key: &str,
+    node_passphrase: &[u8],
+) -> Result<ContentSessionKey> {
+    use pgp::packet::{Packet, PacketParser};
+    use pgp::types::{EskType, PkeskVersion};
+
+    let bytes = STANDARD
+        .decode(b64_key_packet.trim())
+        .map_err(|e| Error::Crypto(format!("decode key packet: {e}")))?;
+    let pkesk = PacketParser::new(Cursor::new(bytes))
+        .find_map(|p| match p {
+            Ok(Packet::PublicKeyEncryptedSessionKey(k)) => Some(k),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Crypto("ContentKeyPacket has no PKESK packet".into()))?;
+    let typ = match pkesk.version() {
+        PkeskVersion::V3 => EskType::V3_4,
+        PkeskVersion::V6 => EskType::V6,
+        PkeskVersion::Other(v) => {
+            return Err(Error::Crypto(format!("unsupported PKESK version {v}")))
+        }
+    };
+    let values = pkesk
+        .values()
+        .map_err(|e| Error::Crypto(format!("PKESK values: {e}")))?;
+
+    let (key, _) = SignedSecretKey::from_armor_single(Cursor::new(node_armored_key.as_bytes()))
+        .map_err(|e| Error::Crypto(format!("node key parse: {e}")))?;
+    let pw = String::from_utf8_lossy(node_passphrase).into_owned();
+
+    let sk = if pkesk.match_identity(&key.primary_key) {
+        pgp::decrypt_session_key(&key.primary_key, || pw.clone(), values, typ)
+    } else if let Some(sub) = key
+        .secret_subkeys
+        .iter()
+        .find(|sub| pkesk.match_identity(&sub.key))
+    {
+        pgp::decrypt_session_key(sub, || pw.clone(), values, typ)
+    } else {
+        return Err(Error::Crypto(
+            "ContentKeyPacket is not encrypted to this node key".into(),
+        ));
+    }
+    .map_err(|e| Error::Crypto(format!("decrypt session key: {e}")))?;
+    Ok(ContentSessionKey(sk))
+}
+
+/// Verify `ContentKeyPacketSignature`: a detached signature by the node key
+/// over the raw session key bytes (gopenpgp `nodeKR.SignDetached(sk.Key)`).
+pub fn verify_content_key_signature(
+    sk: &ContentSessionKey,
+    armored_signature: &str,
+    node_armored_key: &str,
+) -> Result<()> {
+    let (key, _) = SignedSecretKey::from_armor_single(Cursor::new(node_armored_key.as_bytes()))
+        .map_err(|e| Error::Crypto(format!("node key parse: {e}")))?;
+    let (sig, _) =
+        pgp::StandaloneSignature::from_armor_single(Cursor::new(armored_signature.as_bytes()))
+            .map_err(|e| Error::Crypto(format!("parse key packet signature: {e}")))?;
+    sig.verify(&key, sk.key_bytes())
+        .map_err(|e| Error::Crypto(format!("content key signature invalid: {e}")))
+}
+
+/// Decrypt one downloaded block (a bare SEIPD packet) with the file's
+/// session key, after checking `expected_hash_b64` = base64(SHA-256(block)).
+pub fn decrypt_content_block(
+    block: &[u8],
+    sk: &ContentSessionKey,
+    expected_hash_b64: &str,
+) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    let got = STANDARD.encode(Sha256::digest(block));
+    if got != expected_hash_b64 {
+        return Err(Error::Crypto("block hash mismatch".into()));
+    }
+    // A bare SEIPD packet is not a complete OpenPGP message (no ESK), so
+    // parse the packet itself rather than going through `Message`.
+    let edata = pgp::packet::PacketParser::new(Cursor::new(block))
+        .find_map(|p| match p {
+            Ok(pgp::packet::Packet::SymEncryptedProtectedData(d)) => {
+                Some(pgp::Edata::SymEncryptedProtectedData(d))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| Error::Crypto("block is not a SEIPD packet".into()))?;
+    let inner = edata
+        .decrypt(sk.0.clone())
+        .map_err(|e| Error::Crypto(format!("decrypt block: {e}")))?;
+    inner
+        .get_content()
+        .map_err(|e| Error::Crypto(format!("block content: {e}")))?
+        .ok_or_else(|| Error::Crypto("block has no literal data".into()))
+}
+
+/// Verify a block's `EncSignature`: a detached signature of the plaintext by
+/// the signer's address key, itself PGP-encrypted to the node key
+/// (gopenpgp `addrKR.SignDetachedEncrypted(block, nodeKR)`).
+///
+/// `signer_public_keys` are the armored keys of the revision's
+/// `SignatureEmail` address; any one verifying is enough.
+pub fn verify_block_signature(
+    plaintext: &[u8],
+    enc_signature: &str,
+    node_armored_key: &str,
+    node_passphrase: &[u8],
+    signer_public_keys: &[&str],
+) -> Result<()> {
+    let sig_bytes = pgp_decrypt(enc_signature, node_armored_key, node_passphrase)?;
+    let sig = pgp::StandaloneSignature::from_bytes(Cursor::new(sig_bytes))
+        .map_err(|e| Error::Crypto(format!("parse block signature: {e}")))?;
+    for armored in signer_public_keys {
+        if verify_with_any_key(&sig, armored, plaintext) {
+            return Ok(());
+        }
+    }
+    Err(Error::Crypto("block signature invalid".into()))
+}
+
+/// Try a signature against an armored public *or* secret key (primary and
+/// subkeys).
+fn verify_with_any_key(sig: &pgp::StandaloneSignature, armored: &str, data: &[u8]) -> bool {
+    if let Ok((k, _)) = SignedPublicKey::from_armor_single(Cursor::new(armored.as_bytes())) {
+        return sig.verify(&k, data).is_ok()
+            || k.public_subkeys
+                .iter()
+                .any(|s| sig.verify(&s.key, data).is_ok());
+    }
+    if let Ok((k, _)) = SignedSecretKey::from_armor_single(Cursor::new(armored.as_bytes())) {
+        return sig.verify(&k, data).is_ok()
+            || k.secret_subkeys
+                .iter()
+                .any(|s| sig.verify(&s.key, data).is_ok());
+    }
+    false
+}
 
 /// Decrypt a PGP-armored message using the supplied key.
 ///
@@ -51,68 +224,6 @@ pub fn pgp_decrypt(armored_msg: &str, armored_key: &str, key_passphrase: &[u8]) 
         .get_content()
         .map_err(|e| Error::Crypto(format!("get content: {e}")))?
         .ok_or_else(|| Error::Crypto("decrypted message has no literal content".into()))
-}
-
-/// Decrypt a `content_key_packet` (base64-encoded PKESK) using a node's
-/// private key, returning the 32-byte session key.
-///
-/// # Arguments
-/// - `b64_key_packet`   — Base64-encoded OpenPGP PKESK packet.
-/// - `node_armored_key` — PGP-armored node private key.
-/// - `node_passphrase`  — Passphrase that unlocks `node_armored_key`.
-pub fn decrypt_session_key(
-    b64_key_packet: &str,
-    node_armored_key: &str,
-    node_passphrase: &[u8],
-) -> Result<Vec<u8>> {
-    let packet_bytes = STANDARD
-        .decode(b64_key_packet)
-        .map_err(|e| Error::Crypto(format!("decode key packet: {e}")))?;
-
-    let (key, _) = SignedSecretKey::from_armor_single(Cursor::new(node_armored_key.as_bytes()))
-        .map_err(|e| Error::Crypto(format!("node key parse: {e}")))?;
-
-    let msg = Message::from_bytes(Cursor::new(&packet_bytes))
-        .map_err(|e| Error::Crypto(format!("parse key packet: {e}")))?;
-
-    let pw = String::from_utf8_lossy(node_passphrase).into_owned();
-    let (decrypted, _) = msg
-        .decrypt(|| pw.clone(), &[&key])
-        .map_err(|e| Error::Crypto(format!("decrypt key packet: {e}")))?;
-
-    decrypted
-        .get_content()
-        .map_err(|e| Error::Crypto(format!("get content: {e}")))?
-        .ok_or_else(|| Error::Crypto("key packet has no content".into()))
-}
-
-/// Decrypt a single block of file data using the session key.
-///
-/// Blocks are encrypted with **AES-256-CBC** using the content key.
-/// The IV is derived as `SHA-256(content_key ‖ decimal(block_index))[:16]`.
-///
-/// # Arguments
-/// - `encrypted`   — Raw encrypted block bytes from the pre-signed URL.
-/// - `session_key` — 32-byte content key from [`decrypt_session_key`].
-/// - `block_index` — Index of the block (0-based), used for IV derivation.
-pub fn decrypt_block(encrypted: &[u8], session_key: &[u8], block_index: u32) -> Result<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-
-    let iv = {
-        let mut hasher = Sha256::new();
-        hasher.update(session_key);
-        hasher.update(block_index.to_string().as_bytes());
-        let hash = hasher.finalize();
-        hash[..16].to_vec()
-    };
-
-    let mut buf = encrypted.to_vec();
-    let pt = Aes256CbcDec::new_from_slices(session_key, &iv)
-        .map_err(|e| Error::Crypto(format!("init cipher: {e}")))?
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| Error::Crypto(format!("block decrypt: {e}")))?;
-
-    Ok(pt.to_vec())
 }
 
 /// PGP-encrypt plaintext bytes to an armored (public or secret) key.

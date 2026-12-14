@@ -1,0 +1,18 @@
+{
+  "Code": 1000,
+  "Shares": [
+    {
+      "ShareID": "share-id",
+      "LinkID": "root-link-id",
+      "VolumeID": "vol-id",
+      "Type": 1,
+      "State": 1,
+      "CreationTime": 1,
+      "ModifyTime": 2,
+      "Creator": "me@proton.me",
+      "Flags": 1,
+      "Locked": false,
+      "VolumeSoftDeleted": false
+    }
+  ]
+}

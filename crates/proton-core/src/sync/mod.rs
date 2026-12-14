@@ -18,9 +18,10 @@ use crate::api::drive_types::{BlockEntry, CreateFileReq, CreateFolderReq, Create
 use crate::api::types::AddressKey;
 use crate::api::ApiClient;
 use crate::crypto::{
-    compute_name_hash, create_content_key_packet, decrypt_block, decrypt_session_key,
-    encrypt_block, generate_hash_key, generate_node_keypair, generate_session_key, pgp_decrypt,
-    pgp_encrypt, pgp_sign,
+    compute_name_hash, create_content_key_packet, decrypt_content_block,
+    decrypt_content_session_key, encrypt_block, generate_hash_key, generate_node_keypair,
+    generate_session_key, pgp_decrypt, pgp_encrypt, pgp_sign, verify_block_signature,
+    verify_content_key_signature,
 };
 use crate::db::{JobFields, NodeFields, StateDb};
 use crate::drive::keyring::DriveKeyring;
@@ -417,29 +418,57 @@ impl SyncEngine {
         kr: &DriveKeyring,
     ) -> Result<()> {
         let link = self.api.get_link(&node.share_id, &node.link_id).await?;
-        let rev_meta = match link.file_properties {
-            Some(ref fp) => &fp.active_revision,
-            None => return Err(Error::Crypto("no active revision".into())),
-        };
+        let fp = link
+            .file_properties
+            .as_ref()
+            .ok_or_else(|| Error::Crypto("link has no file properties".into()))?;
 
-        let content_key_packet = match link.file_properties {
-            Some(ref fp) => fp.content_key_packet.clone(),
-            None => return Err(Error::Crypto("no content key packet".into())),
-        };
+        // The walk only unlocks folder keys; derive this file's key from its
+        // parent folder's key when needed.
+        let parent = link
+            .parent_link_id
+            .as_deref()
+            .ok_or_else(|| Error::Crypto("file link has no parent".into()))?;
+        let (node_key, node_pass) =
+            kr.key_or_unlock(&node.link_id, parent, &link.node_key, &link.node_passphrase)?;
+        let (node_armored_key, node_passphrase) = (node_key.as_str(), node_pass.as_slice());
 
-        // Get the node's unlocked private key from the keyring.
-        let (node_armored_key, node_passphrase) = kr
-            .get_key(&node.link_id)
-            .ok_or_else(|| Error::Crypto(format!("node key not in keyring: {}", node.link_id)))?;
-
-        // Decrypt the content key packet → 32-byte session key.
+        // Session key from the content key packet, authenticated by the node key.
         let session_key =
-            decrypt_session_key(&content_key_packet, node_armored_key, node_passphrase)?;
+            decrypt_content_session_key(&fp.content_key_packet, node_armored_key, node_passphrase)?;
+        verify_content_key_signature(
+            &session_key,
+            &fp.content_key_packet_signature,
+            node_armored_key,
+        )?;
 
         let revision = self
             .api
-            .get_revision(&node.share_id, &node.link_id, &rev_meta.id)
+            .get_revision(&node.share_id, &node.link_id, &fp.active_revision.id)
             .await?;
+        let mut blocks = revision.blocks.clone();
+        blocks.sort_by_key(|b| b.index);
+
+        // Keys of the address that signed the blocks, if it is one of ours.
+        let signer_keys: Vec<String> = self
+            .api
+            .get_addresses()
+            .await
+            .map(|addrs| {
+                addrs
+                    .into_iter()
+                    .filter(|a| a.email.eq_ignore_ascii_case(&revision.signature_email))
+                    .flat_map(|a| a.keys.into_iter().map(|k| k.private_key))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if signer_keys.is_empty() {
+            tracing::warn!(
+                link_id = %node.link_id,
+                "block signer is not one of this account's addresses; block signatures not verified"
+            );
+        }
+        let signer_refs: Vec<&str> = signer_keys.iter().map(String::as_str).collect();
 
         let full_path = resolve_safe_path(&self.base_path, local_path)?;
 
@@ -461,29 +490,54 @@ impl SyncEngine {
                 .map_err(|e| Error::Io(format!("create parent dir: {e}")))?;
         }
 
-        // Download and decrypt each block, then write plaintext.
-        let mut file = tokio::fs::File::create(&full_path)
+        // Write to a temporary file and rename at the end, so a failed or
+        // tampered download never leaves a truncated file in place.
+        let tmp_path = full_path.with_extension("protondrive-part");
+        let mut file = tokio::fs::File::create(&tmp_path)
             .await
-            .map_err(|e| Error::Io(format!("create {}: {e}", full_path.display())))?;
+            .map_err(|e| Error::Io(format!("create {}: {e}", tmp_path.display())))?;
 
-        // Download blocks in parallel with a concurrency limit of 4,
-        // then decrypt and write in order.
-        for chunk in revision.blocks.chunks(4) {
-            let enc_results: Vec<Vec<u8>> = futures::future::try_join_all(
-                chunk
-                    .iter()
-                    .map(|block| self.api.download_block(&block.url)),
-            )
-            .await?;
+        let result: Result<()> = async {
+            // Download blocks in parallel (×4), then verify/decrypt in order.
+            for chunk in blocks.chunks(4) {
+                let enc_results: Vec<Vec<u8>> = futures::future::try_join_all(
+                    chunk
+                        .iter()
+                        .map(|block| self.api.download_block(&block.bare_url, &block.token)),
+                )
+                .await?;
 
-            for (enc, block) in enc_results.into_iter().zip(chunk) {
-                let pt = decrypt_block(&enc, &session_key, block.index)?;
-                self.download_throttle.acquire(pt.len()).await;
-                tokio::io::AsyncWriteExt::write_all(&mut file, &pt)
-                    .await
-                    .map_err(|e| Error::Io(format!("write block: {e}")))?;
+                for (enc, block) in enc_results.into_iter().zip(chunk) {
+                    let pt = decrypt_content_block(&enc, &session_key, &block.hash)?;
+                    if !signer_refs.is_empty() {
+                        verify_block_signature(
+                            &pt,
+                            &block.enc_signature,
+                            node_armored_key,
+                            node_passphrase,
+                            &signer_refs,
+                        )?;
+                    }
+                    self.download_throttle.acquire(pt.len()).await;
+                    tokio::io::AsyncWriteExt::write_all(&mut file, &pt)
+                        .await
+                        .map_err(|e| Error::Io(format!("write block: {e}")))?;
+                }
             }
+            tokio::io::AsyncWriteExt::flush(&mut file)
+                .await
+                .map_err(|e| Error::Io(format!("flush: {e}")))?;
+            Ok(())
         }
+        .await;
+        drop(file);
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&tmp_path, &full_path)
+            .await
+            .map_err(|e| Error::Io(format!("rename into place: {e}")))?;
 
         // Mark synced in DB.
         self.db.upsert_node(&NodeFields {

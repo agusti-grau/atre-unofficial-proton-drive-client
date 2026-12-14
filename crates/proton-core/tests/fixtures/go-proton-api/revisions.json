@@ -1,0 +1,15 @@
+{
+  "Code": 1000,
+  "Revisions": [
+    {
+      "ID": "rev-id",
+      "CreateTime": 1700000000,
+      "Size": 12,
+      "ManifestSignature": "-----BEGIN PGP SIGNATURE-----",
+      "SignatureEmail": "me@proton.me",
+      "State": 1,
+      "Thumbnail": 0,
+      "ThumbnailHash": ""
+    }
+  ]
+}

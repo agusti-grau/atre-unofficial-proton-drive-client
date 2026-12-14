@@ -1,0 +1,26 @@
+{
+  "Addresses": [
+    {
+      "DisplayName": "Me",
+      "Email": "me@proton.me",
+      "ID": "addr-id",
+      "Keys": [
+        {
+          "Active": 1,
+          "Flags": 3,
+          "ID": "addr-key-id",
+          "Primary": 1,
+          "PrivateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+          "Signature": "-----BEGIN PGP SIGNATURE-----",
+          "Token": "-----BEGIN PGP MESSAGE-----"
+        }
+      ],
+      "Order": 1,
+      "Receive": 1,
+      "Send": 1,
+      "Status": 1,
+      "Type": 1
+    }
+  ],
+  "Code": 1000
+}

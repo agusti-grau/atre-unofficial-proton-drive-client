@@ -1,0 +1,20 @@
+{
+  "Code": 1000,
+  "Volumes": [
+    {
+      "VolumeID": "vol-id",
+      "CreationTime": 1,
+      "ModifyTime": 2,
+      "MaxSpace": 5368709120,
+      "UsedSpace": 3,
+      "DownloadedBytes": 0,
+      "UploadedBytes": 0,
+      "State": 1,
+      "Share": {
+        "ShareID": "share-id",
+        "LinkID": "root-link-id"
+      },
+      "RestoreStatus": null
+    }
+  ]
+}

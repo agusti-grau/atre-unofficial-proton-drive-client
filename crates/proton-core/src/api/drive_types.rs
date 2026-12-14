@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Volume {
+    #[serde(rename = "VolumeID")]
     pub volume_id: String,
     pub state: VolumeState,
     /// The default share / root of this volume.
@@ -22,8 +23,10 @@ pub struct Volume {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct VolumeShare {
+    #[serde(rename = "ShareID")]
     pub share_id: String,
     /// LinkID of the root folder.
+    #[serde(rename = "LinkID")]
     pub link_id: String,
 }
 
@@ -66,9 +69,12 @@ impl Serialize for VolumeState {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ShareMetadata {
+    #[serde(rename = "ShareID")]
     pub share_id: String,
     /// LinkID of the share's root folder.
+    #[serde(rename = "LinkID")]
     pub link_id: String,
+    #[serde(rename = "VolumeID")]
     pub volume_id: String,
     #[serde(rename = "Type")]
     pub share_type: ShareType,
@@ -86,7 +92,9 @@ pub struct Share {
     #[serde(flatten)]
     pub metadata: ShareMetadata,
 
+    #[serde(rename = "AddressID")]
     pub address_id: String,
+    #[serde(rename = "AddressKeyID")]
     pub address_key_id: String,
 
     /// PGP-armored encrypted share private key.
@@ -211,8 +219,10 @@ impl Serialize for ShareFlags {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Link {
+    #[serde(rename = "LinkID")]
     pub link_id: String,
     /// `None` only for the root link of a share.
+    #[serde(rename = "ParentLinkID")]
     pub parent_link_id: Option<String>,
 
     #[serde(rename = "Type")]
@@ -228,6 +238,7 @@ pub struct Link {
     /// File size in bytes.  0 for folders.
     pub size: i64,
     pub state: LinkState,
+    #[serde(rename = "MIMEType")]
     pub mime_type: String,
 
     pub create_time: i64,
@@ -284,6 +295,10 @@ pub struct RevisionMetadata {
     pub create_time: i64,
     pub size: i64,
     pub state: RevisionState,
+    #[serde(default)]
+    pub manifest_signature: String,
+    #[serde(default)]
+    pub signature_email: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,7 +420,10 @@ impl Serialize for RevisionState {
 
 // ── Revision (file content) ───────────────────────────────────────────────
 
-/// A single revision of a file, returned by `GET .../revisions/{id}`.
+/// A single revision of a file, returned by
+/// `GET /drive/shares/{shareID}/files/{linkID}/revisions/{revisionID}`.
+///
+/// Field names follow go-proton-api `Revision` (`RevisionMetadata` + `Blocks`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Revision {
@@ -414,23 +432,40 @@ pub struct Revision {
     pub create_time: i64,
     pub size: i64,
     pub state: RevisionState,
+    /// Signature of the block manifest, by the signer's address key.
+    #[serde(default)]
     pub manifest_signature: String,
-    pub signature_address: String,
-    pub x_attr: String,
+    /// Address that signed the revision (manifest and blocks).
+    #[serde(default)]
+    pub signature_email: String,
+    /// PGP-encrypted extended attributes (real mtime, block sizes, ...).
+    #[serde(default)]
+    pub x_attr: Option<String>,
+    #[serde(default)]
     pub blocks: Vec<Block>,
 }
 
-/// One encrypted block within a revision.
+/// One encrypted block within a revision (go-proton-api `Block`).
+///
+/// The block body is a bare OpenPGP SEIPD packet encrypted with the file's
+/// session key (from `FileProperties.ContentKeyPacket`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Block {
+    /// 1-based block index.
     pub index: u32,
-    pub size: u64,
-    pub enc_signature: String,
+    /// Storage URL; fetch with header `pm-storage-token: <token>`.
+    #[serde(rename = "BareURL")]
+    pub bare_url: String,
+    pub token: String,
+    /// Base64 SHA-256 of the encrypted block body.
     pub hash: String,
-    /// Pre-signed download URL for this block.
-    pub url: String,
-    pub enc_sha256: String,
+    /// PGP message (encrypted to the node key) holding a detached signature
+    /// of the plaintext block by `signature_email`'s address key.
+    #[serde(default)]
+    pub enc_signature: String,
+    #[serde(default)]
+    pub signature_email: String,
 }
 
 // ── Folder-create request ──────────────────────────────────────────────────
