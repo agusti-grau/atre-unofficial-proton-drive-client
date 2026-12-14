@@ -64,6 +64,26 @@ pub struct TwoFactorInfo {
     pub enabled: u32,
 }
 
+// ── Human verification ────────────────────────────────────────────────────
+
+/// `Details` of an API error with code 9001 (go-proton-api `APIHVDetails`).
+#[derive(Clone, Deserialize)]
+pub struct HvDetails {
+    #[serde(rename = "HumanVerificationMethods", default)]
+    pub methods: Vec<String>,
+    #[serde(rename = "HumanVerificationToken")]
+    pub token: String,
+}
+
+impl std::fmt::Debug for HvDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HvDetails")
+            .field("methods", &self.methods)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 // ── 2FA ───────────────────────────────────────────────────────────────────
 
 /// Body for `POST /auth/v4/2fa`.

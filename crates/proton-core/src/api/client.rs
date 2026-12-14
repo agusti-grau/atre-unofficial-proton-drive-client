@@ -106,15 +106,21 @@ impl ApiClient {
     }
 
     /// `POST /auth/v4` — submit SRP proof and receive session tokens.
-    pub async fn authenticate(&self, req: &AuthRequest) -> Result<AuthResponse> {
-        let text = self
-            .client
-            .post(format!("{}/auth/v4", self.base_url))
-            .json(req)
-            .send()
-            .await?
-            .text()
-            .await?;
+    ///
+    /// `hv` carries a solved human-verification challenge (see
+    /// [`Error::HumanVerification`]); headers as in go-proton-api.
+    pub async fn authenticate(
+        &self,
+        req: &AuthRequest,
+        hv: Option<&crate::api::types::HvDetails>,
+    ) -> Result<AuthResponse> {
+        let mut builder = self.client.post(format!("{}/auth/v4", self.base_url));
+        if let Some(hv) = hv {
+            builder = builder
+                .header("x-pm-human-verification-token", &hv.token)
+                .header("x-pm-human-verification-token-type", hv.methods.join(","));
+        }
+        let text = builder.json(req).send().await?.text().await?;
 
         check_api_code(&text)?;
         let parsed: AuthResponse = serde_json::from_str(&text)?;
@@ -749,6 +755,13 @@ fn check_api_code(text: &str) -> Result<()> {
     if code == 1000 {
         return Ok(());
     }
+    if code == 9001 {
+        if let Ok(hv) =
+            serde_json::from_value::<crate::api::types::HvDetails>(raw["Details"].clone())
+        {
+            return Err(Error::HumanVerification(hv));
+        }
+    }
     let message = raw["Error"].as_str().unwrap_or("<no message>").to_string();
     Err(Error::Api { code, message })
 }
@@ -763,12 +776,30 @@ mod check_code_tests {
     }
 
     #[test]
+    fn hv_error_is_typed_and_token_not_displayed() {
+        let body = r#"{"Code":9001,"Error":"CAPTCHA",
+            "Details":{"HumanVerificationToken":"SECRETVALUE","HumanVerificationMethods":["captcha"]}}"#;
+        match check_api_code(body) {
+            Err(e @ Error::HumanVerification(_)) => {
+                assert!(!e.to_string().contains("SECRETVALUE"));
+                assert!(!format!("{e:?}").contains("SECRETVALUE"));
+                let Error::HumanVerification(hv) = e else {
+                    unreachable!()
+                };
+                assert_eq!(hv.token, "SECRETVALUE");
+                assert_eq!(hv.methods, vec!["captcha"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn error_code_surfaces_message_without_details() {
-        let body = r#"{"Code":9001,"Error":"Human verification required",
+        let body = r#"{"Code":9002,"Error":"Human verification required",
             "Details":{"HumanVerificationToken":"secret-token","HumanVerificationMethods":["captcha"]}}"#;
         match check_api_code(body) {
             Err(Error::Api { code, message }) => {
-                assert_eq!(code, 9001);
+                assert_eq!(code, 9002);
                 assert_eq!(message, "Human verification required");
                 assert!(!message.contains("secret-token"));
             }

@@ -8,6 +8,12 @@ pub enum Error {
     #[error("API error {code}: {message}")]
     Api { code: i32, message: String },
 
+    /// API code 9001: the user must solve a challenge (CAPTCHA) at
+    /// [`crate::auth::hv_url`] and the login must be retried with
+    /// [`crate::auth::login_with_hv`].  The token is not shown in `Display`.
+    #[error("human verification required (methods: {})", .0.methods.join(","))]
+    HumanVerification(crate::api::types::HvDetails),
+
     #[error("Authentication failed: {0}")]
     Auth(String),
 

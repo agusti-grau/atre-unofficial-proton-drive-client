@@ -258,9 +258,21 @@ async fn cmd_login() -> Result<()> {
 
     println!("Authenticating…");
 
-    let result = auth::login(username.trim(), &password)
-        .await
-        .context("Login failed")?;
+    let result = match auth::login(username.trim(), &password).await {
+        Err(proton_core::Error::HumanVerification(hv)) => {
+            println!(
+                "\nHuman verification requested. Open this URL in a browser, \
+                 complete the challenge, then press ENTER:\n\n{}\n",
+                auth::hv_url(&hv)
+            );
+            prompt("")?;
+            println!("Authenticating…");
+            auth::login_with_hv(username.trim(), &password, Some(&hv))
+                .await
+                .context("Login failed")?
+        }
+        other => other.context("Login failed")?,
+    };
 
     match result {
         LoginResult::Success(session) => {

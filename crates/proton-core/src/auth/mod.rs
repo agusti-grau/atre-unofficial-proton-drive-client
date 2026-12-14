@@ -5,7 +5,7 @@
 pub mod password;
 pub mod srp;
 
-use crate::api::types::AuthRequest;
+use crate::api::types::{AuthRequest, HvDetails};
 use crate::api::{ApiClient, Session};
 use crate::crypto;
 use crate::{Error, Result};
@@ -29,6 +29,26 @@ pub enum LoginResult {
 /// 5. Submit proof and verify server response.
 /// 6. Return a `Session` (or indicate that 2FA is still needed).
 pub async fn login(username: &str, password: &str) -> Result<LoginResult> {
+    login_with_hv(username, password, None).await
+}
+
+/// URL where the user solves a human-verification challenge
+/// (same format as Proton Bridge `FormatHvURL`).
+pub fn hv_url(hv: &HvDetails) -> String {
+    format!(
+        "https://verify.proton.me/?methods={}&token={}",
+        hv.methods.join(","),
+        hv.token
+    )
+}
+
+/// [`login`], retried after the user solved the challenge from a previous
+/// [`Error::HumanVerification`]. Runs the whole SRP exchange again, as Bridge does.
+pub async fn login_with_hv(
+    username: &str,
+    password: &str,
+    hv: Option<&HvDetails>,
+) -> Result<LoginResult> {
     let client = ApiClient::new()?;
 
     // ── Step 1: Fetch SRP parameters ──────────────────────────────────────
@@ -59,7 +79,7 @@ pub async fn login(username: &str, password: &str) -> Result<LoginResult> {
         client_proof: proof.client_proof,
         srp_session: info.srp_session,
     };
-    let auth_resp = client.authenticate(&auth_req).await?;
+    let auth_resp = client.authenticate(&auth_req, hv).await?;
 
     // ── Step 5b: Verify server proof (mutual authentication) ───────────────
     if auth_resp.server_proof != proof.expected_server_proof {

@@ -18,7 +18,11 @@
 //! cargo test -p proton-core --test live_probe -- --ignored --nocapture
 //! ```
 //!
-//! The output contains only step results, HTTP status codes, JSON field
+//! If Proton asks for human verification (API code 9001), the probe prints a
+//! verify.proton.me URL and waits for ENTER after you solve it in a browser.
+//! That URL contains a short-lived token: do not paste it back.
+//!
+//! The rest of the output contains only step results, HTTP status codes, JSON field
 //! *names*, lengths and the first byte of the encrypted block — no tokens,
 //! URLs, keys or file contents — so it is safe to paste back.
 
@@ -72,7 +76,18 @@ async fn f0_download_compat_probe() {
     let expected = env("PROTON_PROBE_SHA256").to_lowercase();
 
     // ── 1. Login ──────────────────────────────────────────────────────────
-    let session = match auth::login(&user, &pass).await {
+    let mut result = auth::login(&user, &pass).await;
+    if let Err(proton_core::Error::HumanVerification(hv)) = &result {
+        println!(
+            "[F0] human verification requested: open this URL, solve it, then press ENTER\n\n{}\n",
+            auth::hv_url(hv)
+        );
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).ok();
+        let hv = hv.clone();
+        result = auth::login_with_hv(&user, &pass, Some(&hv)).await;
+    }
+    let session = match result {
         Ok(LoginResult::Success(s)) => s,
         Ok(LoginResult::TwoFactorRequired(client)) => {
             let code = env("PROTON_TOTP");
