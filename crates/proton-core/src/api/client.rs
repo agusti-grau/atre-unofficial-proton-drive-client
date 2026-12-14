@@ -12,7 +12,10 @@ const BASE_URL: &str = "https://mail.proton.me/api";
 
 /// Value sent in the `x-pm-appversion` header.
 /// Must match a version Proton's server accepts; use a known-good value.
-const DEFAULT_APP_VERSION: &str = "Other/0.1.0";
+/// Third-party client identifier, following the `external-drive-<name>@<ver>-stable`
+/// scheme Proton accepts for external Drive clients (same scheme rclone uses).
+const DEFAULT_APP_VERSION: &str =
+    concat!("external-drive-atre@", env!("CARGO_PKG_VERSION"), "-stable");
 
 /// Value sent in `x-pm-appversion`.
 ///

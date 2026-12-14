@@ -55,7 +55,7 @@ async fn mock_api_auth_info_returns_valid_params() {
             "ServerEphemeral": "w+4BcD3Xk8R5...",
             "Version": 4,
             "Salt": "dGhpcyBpcyBhIHNhbHQ=",
-            "SrpSession": "mock-srp-session-42"
+            "SRPSession": "mock-srp-session-42"
         })))
         .mount(&mock_server)
         .await;

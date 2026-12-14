@@ -16,6 +16,7 @@ pub struct AuthInfoResponse {
     /// Base64-encoded 16-byte salt (used for both bcrypt and SRP x computation).
     pub salt: String,
     /// Opaque session identifier echoed back in the auth request.
+    #[serde(rename = "SRPSession")]
     pub srp_session: String,
 }
 
@@ -30,6 +31,7 @@ pub struct AuthRequest {
     pub client_ephemeral: String,
     /// Base64-encoded client proof M1.
     pub client_proof: String,
+    #[serde(rename = "SRPSession")]
     pub srp_session: String,
 }
 
@@ -42,15 +44,20 @@ pub struct AuthResponse {
     pub uid: String,
     pub access_token: String,
     pub refresh_token: String,
-    pub token_type: String,
+    /// Not sent by the current API; kept optional for older responses.
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
     pub scope: String,
     /// Base64-encoded server proof M2 — must be verified before trusting the session.
+    /// Absent in `/auth/v4/refresh` responses.
+    #[serde(default)]
     pub server_proof: String,
-    #[serde(rename = "2FA")]
+    #[serde(rename = "2FA", default)]
     pub two_factor: TwoFactorInfo,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TwoFactorInfo {
     /// Bitmask: 0 = none, 1 = TOTP, 2 = FIDO2, 3 = both.
@@ -71,12 +78,14 @@ pub struct TwoFactorRequest {
 
 /// Body for `POST /auth/v4/refresh`.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "PascalCase")]
 pub struct RefreshRequest {
+    #[serde(rename = "UID")]
     pub uid: String,
     pub refresh_token: String,
-    pub grant_type: String,    // "refresh_token"
-    pub redirect_uri: String,  // "https://proton.me"
+    pub grant_type: String, // "refresh_token"
+    #[serde(rename = "RedirectURI")]
+    pub redirect_uri: String, // "https://proton.me"
     pub response_type: String, // "token"
 }
 
@@ -141,5 +150,70 @@ impl std::fmt::Debug for Session {
             .field("refresh_token", &"[REDACTED]")
             .field("username", &self.username)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Shapes taken from ProtonMail/go-proton-api manager_auth_types.go.
+
+    #[test]
+    fn auth_info_parses_official_shape() {
+        let json = r#"{"Code":1000,"Version":4,"Modulus":"m","ServerEphemeral":"b",
+            "Salt":"s","SRPSession":"sess","2FA":{"Enabled":0,"FIDO2":{}}}"#;
+        let r: AuthInfoResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(r.srp_session, "sess");
+    }
+
+    #[test]
+    fn auth_request_serialises_srp_session_uppercase() {
+        let req = AuthRequest {
+            username: "u".into(),
+            client_ephemeral: "a".into(),
+            client_proof: "p".into(),
+            srp_session: "sess".into(),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["SRPSession"], "sess");
+    }
+
+    #[test]
+    fn auth_response_parses_official_shape_without_token_type() {
+        let json = r#"{"Code":1000,"UserID":"x","UID":"uid","AccessToken":"at",
+            "RefreshToken":"rt","ServerProof":"sp","Scope":"full",
+            "2FA":{"Enabled":1,"FIDO2":{}},"PasswordMode":1}"#;
+        let r: AuthResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(r.uid, "uid");
+        assert_eq!(r.two_factor.enabled, 1);
+    }
+
+    #[test]
+    fn refresh_response_parses_without_server_proof_or_2fa() {
+        let json = r#"{"Code":1000,"UID":"uid","AccessToken":"at","RefreshToken":"rt"}"#;
+        let r: AuthResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(r.access_token, "at");
+    }
+
+    #[test]
+    fn refresh_request_uses_pascal_case_keys() {
+        let req = RefreshRequest {
+            uid: "u".into(),
+            refresh_token: "r".into(),
+            grant_type: "refresh_token".into(),
+            redirect_uri: "https://proton.me".into(),
+            response_type: "token".into(),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        for k in [
+            "UID",
+            "RefreshToken",
+            "GrantType",
+            "RedirectURI",
+            "ResponseType",
+        ] {
+            assert!(v.get(k).is_some(), "missing {k}");
+        }
     }
 }
