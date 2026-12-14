@@ -75,32 +75,48 @@ async fn f0_download_compat_probe() {
     let probe_name = env("PROTON_PROBE_FILE");
     let expected = env("PROTON_PROBE_SHA256").to_lowercase();
 
-    // ── 1. Login ──────────────────────────────────────────────────────────
-    let mut result = auth::login(&user, &pass).await;
-    if let Err(proton_core::Error::HumanVerification(hv)) = &result {
-        println!(
-            "[F0] human verification requested: open this URL, solve it, then press ENTER\n\n{}\n",
-            auth::hv_url(hv)
-        );
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).ok();
-        let hv = hv.clone();
-        result = auth::login_with_hv(&user, &pass, Some(&hv)).await;
-    }
-    let session = match result {
-        Ok(LoginResult::Success(s)) => s,
-        Ok(LoginResult::TwoFactorRequired(client)) => {
-            let code = env("PROTON_TOTP");
-            auth::complete_2fa(&client, &code)
-                .await
-                .expect("2FA failed")
+    // ── 1. Login (reuse the keyring session if there is one) ──────────────
+    // Every fresh SRP login counts towards Proton's abuse limits (API 2028),
+    // so a successful session is saved and reused across probe runs.
+    let saved = proton_core::keyring::load_session()
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| s.username == user);
+    let session = if let Some(s) = saved {
+        step("1 login", true, "(reused keyring session, no SRP)");
+        s
+    } else {
+        let mut result = auth::login(&user, &pass).await;
+        if let Err(proton_core::Error::HumanVerification(hv)) = &result {
+            println!(
+                "[F0] human verification requested: open this URL, solve it, then press ENTER\n\n{}\n",
+                auth::hv_url(hv)
+            );
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).ok();
+            let hv = hv.clone();
+            result = auth::login_with_hv(&user, &pass, Some(&hv)).await;
         }
-        Err(e) => {
-            step("1 login (SRP)", false, &e);
-            panic!("cannot continue without login");
+        let session = match result {
+            Ok(LoginResult::Success(s)) => s,
+            Ok(LoginResult::TwoFactorRequired(client)) => {
+                let code = env("PROTON_TOTP");
+                auth::complete_2fa(&client, &code)
+                    .await
+                    .expect("2FA failed")
+            }
+            Err(e) => {
+                step("1 login (SRP)", false, &e);
+                panic!("cannot continue without login");
+            }
+        };
+        step("1 login (SRP)", true, "");
+        if let Err(e) = proton_core::keyring::save_session(&session).await {
+            println!("[F0]   warn: could not save session to keyring: {e}");
         }
+        session
     };
-    step("1 login (SRP)", true, "");
 
     let api = ApiClient::new().unwrap().with_session(session.clone());
     let drive = DriveClient::new(ApiClient::new().unwrap().with_session(session.clone()));
