@@ -12,7 +12,22 @@ const BASE_URL: &str = "https://mail.proton.me/api";
 
 /// Value sent in the `x-pm-appversion` header.
 /// Must match a version Proton's server accepts; use a known-good value.
-const APP_VERSION: &str = "Other/0.1.0";
+const DEFAULT_APP_VERSION: &str = "Other/0.1.0";
+
+/// Value sent in `x-pm-appversion`.
+///
+/// Proton rejects unrecognised values with API error 5002 ("Invalid app
+/// version"), so this can be overridden with the `PROTON_APP_VERSION`
+/// environment variable.
+pub fn app_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("PROTON_APP_VERSION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_APP_VERSION.to_string())
+    })
+}
 
 pub struct ApiClient {
     client: Client,
@@ -44,7 +59,8 @@ impl ApiClient {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             "x-pm-appversion",
-            header::HeaderValue::from_static(APP_VERSION),
+            header::HeaderValue::from_str(app_version())
+                .map_err(|e| Error::Io(format!("invalid PROTON_APP_VERSION: {e}")))?,
         );
         headers.insert(
             header::ACCEPT,
@@ -538,7 +554,7 @@ impl ApiClient {
             )
             .header("x-pm-uid", &session.uid)
             .header("Authorization", format!("Bearer {}", session.access_token))
-            .header("x-pm-appversion", APP_VERSION)
+            .header("x-pm-appversion", app_version())
             .header("Content-Type", "application/json;charset=utf-8")
             .body(json);
 
@@ -577,7 +593,7 @@ impl ApiClient {
             )
             .header("x-pm-uid", &session.uid)
             .header("Authorization", format!("Bearer {}", session.access_token))
-            .header("x-pm-appversion", APP_VERSION)
+            .header("x-pm-appversion", app_version())
             .header("Content-Type", "application/json;charset=utf-8")
             .body(json)
             .send()
