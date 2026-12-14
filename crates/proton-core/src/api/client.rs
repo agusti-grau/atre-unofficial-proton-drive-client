@@ -100,18 +100,7 @@ impl ApiClient {
             .text()
             .await?;
 
-        // Parse generically first so API error responses (which omit SRP
-        // fields such as `Modulus`) surface as proper API errors instead of
-        // serde "missing field" failures.
-        let raw: serde_json::Value = serde_json::from_str(&text)?;
-        let code = raw["Code"].as_i64().unwrap_or(0) as i32;
-        if code != 1000 {
-            return Err(Error::Api {
-                code,
-                message: text,
-            });
-        }
-
+        check_api_code(&text)?;
         let parsed: AuthInfoResponse = serde_json::from_str(&text)?;
         Ok(parsed)
     }
@@ -127,13 +116,8 @@ impl ApiClient {
             .text()
             .await?;
 
+        check_api_code(&text)?;
         let parsed: AuthResponse = serde_json::from_str(&text)?;
-        if parsed.code != 1000 {
-            return Err(Error::Api {
-                code: parsed.code,
-                message: text,
-            });
-        }
         Ok(parsed)
     }
 
@@ -190,13 +174,8 @@ impl ApiClient {
             .text()
             .await?;
 
+        check_api_code(&text)?;
         let parsed: AuthResponse = serde_json::from_str(&text)?;
-        if parsed.code != 1000 {
-            return Err(Error::Api {
-                code: parsed.code,
-                message: text,
-            });
-        }
         Ok(parsed)
     }
 
@@ -755,5 +734,45 @@ impl ApiClient {
             .unwrap()
             .clone()
             .ok_or_else(|| Error::Auth("No active session — login first".into()))
+    }
+}
+
+/// Check the `Code` of a Proton API JSON body before typed parsing.
+///
+/// Error responses omit the success fields, so parsing them as the success
+/// type would hide the real cause behind a serde "missing field" error.
+/// Only `Code` and the human-readable `Error` string are kept: `Details`
+/// can carry short-lived tokens (e.g. human-verification) and is dropped.
+fn check_api_code(text: &str) -> Result<()> {
+    let raw: serde_json::Value = serde_json::from_str(text)?;
+    let code = raw["Code"].as_i64().unwrap_or(0) as i32;
+    if code == 1000 {
+        return Ok(());
+    }
+    let message = raw["Error"].as_str().unwrap_or("<no message>").to_string();
+    Err(Error::Api { code, message })
+}
+
+#[cfg(test)]
+mod check_code_tests {
+    use super::*;
+
+    #[test]
+    fn success_code_passes() {
+        assert!(check_api_code(r#"{"Code":1000}"#).is_ok());
+    }
+
+    #[test]
+    fn error_code_surfaces_message_without_details() {
+        let body = r#"{"Code":9001,"Error":"Human verification required",
+            "Details":{"HumanVerificationToken":"secret-token","HumanVerificationMethods":["captcha"]}}"#;
+        match check_api_code(body) {
+            Err(Error::Api { code, message }) => {
+                assert_eq!(code, 9001);
+                assert_eq!(message, "Human verification required");
+                assert!(!message.contains("secret-token"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }
