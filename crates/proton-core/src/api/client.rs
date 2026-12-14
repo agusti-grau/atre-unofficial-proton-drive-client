@@ -628,6 +628,26 @@ impl ApiClient {
         Ok(parsed.addresses)
     }
 
+    /// `GET /core/v4/users` — the account, including its user keys.
+    pub async fn get_user(&self) -> Result<crate::api::types::User> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Resp {
+            code: i32,
+            user: crate::api::types::User,
+        }
+
+        let text = self.authed_get("/core/v4/users").await?;
+        let parsed: Resp = serde_json::from_str(&text)?;
+        if parsed.code != 1000 {
+            return Err(Error::Api {
+                code: parsed.code,
+                message: text,
+            });
+        }
+        Ok(parsed.user)
+    }
+
     /// `GET /core/v4/keys/salts` — per-key bcrypt salts for key-password derivation.
     pub async fn get_key_salts(&self) -> Result<Vec<KeySalt>> {
         #[derive(serde::Deserialize)]

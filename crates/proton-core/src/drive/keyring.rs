@@ -37,7 +37,8 @@
 use std::collections::HashMap;
 
 use crate::api::drive_types::Share;
-use crate::auth::password::hash_password;
+use crate::api::types::{AddressKey, KeySalt, UserKey};
+use crate::auth::password::mailbox_password;
 use crate::crypto::{pgp_decrypt, pgp_encrypt};
 use crate::{Error, Result};
 
@@ -196,19 +197,104 @@ impl DriveKeyring {
 
 // ── Key-password derivation ────────────────────────────────────────────────
 
-/// Derive the key password for an address key.
+/// Derive a key passphrase from the login password and the key's salt.
 ///
-/// Uses the same bcrypt derivation as the SRP password hash, but with the
-/// per-key salt returned by `GET /core/v4/keys/salts`.
-///
-/// # Arguments
-/// - `user_password` — The user's plaintext login password.
-/// - `key_salt_b64`  — Base64-encoded key salt from `/keys/salts`.
-///   If `None` or empty, `user_password` is used directly.
+/// With a salt: go-proton-api `SaltForKey` (see
+/// [`crate::auth::password::mailbox_password`]). Without one (very old
+/// accounts): the raw password.
 pub fn derive_key_password(user_password: &str, key_salt_b64: Option<&str>) -> Result<Vec<u8>> {
     match key_salt_b64 {
-        Some(salt) if !salt.is_empty() => hash_password(user_password, salt)
+        Some(salt) if !salt.is_empty() => mailbox_password(user_password, salt)
             .map_err(|e| Error::Crypto(format!("key password derivation failed: {e}"))),
         _ => Ok(user_password.as_bytes().to_vec()),
+    }
+}
+
+/// Passphrase that unlocks `address_key`.
+///
+/// - Migrated accounts (address key has a `Token`): the token is PGP-encrypted
+///   to the user key; its plaintext is the address key passphrase.  The user
+///   key passphrase is derived with the user key's salt.
+/// - Legacy accounts (no token): derived directly with the address key's salt.
+pub fn address_key_passphrase(
+    user_password: &str,
+    address_key: &AddressKey,
+    user_keys: &[UserKey],
+    salts: &[KeySalt],
+) -> Result<Vec<u8>> {
+    let salt_for = |id: &str| {
+        salts
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.key_salt.as_deref())
+    };
+
+    let Some(token) = address_key.token.as_deref().filter(|t| !t.is_empty()) else {
+        return derive_key_password(user_password, salt_for(&address_key.id));
+    };
+
+    // Primary active user key first, then any other active one.
+    let mut candidates: Vec<&UserKey> = user_keys.iter().filter(|k| k.active == 1).collect();
+    candidates.sort_by_key(|k| std::cmp::Reverse(k.primary));
+
+    let mut last_err = Error::Crypto("no active user key to decrypt address key token".into());
+    for uk in candidates {
+        let user_pass = derive_key_password(user_password, salt_for(&uk.id))?;
+        match pgp_decrypt(token, &uk.private_key, &user_pass) {
+            Ok(pt) => return Ok(pt),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod address_key_tests {
+    use super::*;
+    use crate::crypto::{generate_node_keypair, pgp_encrypt};
+
+    fn key(id: &str, armored: &str, token: Option<String>) -> AddressKey {
+        AddressKey {
+            id: id.into(),
+            private_key: armored.into(),
+            primary: 1,
+            active: 1,
+            token,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn migrated_account_decrypts_token_with_user_key() {
+        // The generated key is locked with hex(passphrase); with no salt the
+        // login password is used as-is, so use that hex string as "password".
+        let (user_armored, raw_pass) = generate_node_keypair().unwrap();
+        let password = hex::encode(raw_pass);
+        let token = pgp_encrypt(b"address-key-passphrase", &user_armored).unwrap();
+
+        let addr_key = key("addr", "unused", Some(token));
+        let user_keys = vec![key("user", &user_armored, None)];
+        let got = address_key_passphrase(&password, &addr_key, &user_keys, &[]).unwrap();
+        assert_eq!(got, b"address-key-passphrase");
+    }
+
+    #[test]
+    fn migrated_account_wrong_password_fails() {
+        let (user_armored, _) = generate_node_keypair().unwrap();
+        let token = pgp_encrypt(b"x", &user_armored).unwrap();
+        let addr_key = key("addr", "unused", Some(token));
+        let user_keys = vec![key("user", &user_armored, None)];
+        assert!(address_key_passphrase("wrong", &addr_key, &user_keys, &[]).is_err());
+    }
+
+    #[test]
+    fn legacy_account_uses_address_key_salt() {
+        let addr_key = key("addr", "unused", None);
+        let salts = vec![KeySalt {
+            id: "addr".into(),
+            key_salt: Some("AAECAwQFBgcICQoLDA0ODw==".into()),
+        }];
+        let got = address_key_passphrase("abc123", &addr_key, &[], &salts).unwrap();
+        assert_eq!(got, b"W/2BN2I.XxcPPIkJQpte3ZIV7CbhcpW");
     }
 }

@@ -119,6 +119,20 @@ pub struct Address {
     pub keys: Vec<AddressKey>,
 }
 
+// ── User ──────────────────────────────────────────────────────────────────
+
+/// A user (account-level) private key. Same wire shape as an address key.
+pub type UserKey = AddressKey;
+
+/// Response body of `GET /core/v4/users` (only the fields we need).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct User {
+    #[serde(rename = "ID")]
+    pub id: String,
+    pub keys: Vec<UserKey>,
+}
+
 // ── Key salts ─────────────────────────────────────────────────────────────
 
 /// Per-key bcrypt salt used to derive the key password.

@@ -1,34 +1,38 @@
 //! SRP-6a implementation for Proton's authentication protocol.
 //!
-//! ## Proton-specific variant
+//! A line-by-line port of `ProtonMail/go-srp` (`srp.go`, `GenerateProofs`).
 //!
 //! | Parameter | Value |
 //! |-----------|-------|
 //! | Prime N   | 2048-bit safe prime, PGP-signed, fetched from API |
 //! | Generator g | 2 |
 //! | Hash H    | `expand_hash` (4× SHA-512, 256-byte output) |
-//! | Wire encoding | Big-endian, zero-padded to 256 bytes |
-//! | x (password key) | `expand_hash(bcrypt_output ‖ modulus_bytes)` |
-//! | K (session key) | `expand_hash(S_padded)` — 256 bytes |
-//! | M1 (client proof) | `expand_hash(A ‖ B ‖ K)` |
-//! | M2 (server proof) | `expand_hash(A ‖ M1 ‖ K)` |
+//! | Integer encoding | **Little-endian**, zero-padded to 256 bytes |
+//! | k (multiplier) | `H(g ‖ N) mod N` |
+//! | u (scramble) | `H(A ‖ B)` |
+//! | x (password key) | `H(bcrypt_output ‖ modulus_bytes)` |
+//! | S (shared secret) | `(B − k·g^x)^(u·x + a mod (N−1)) mod N` |
+//! | M1 (client proof) | `H(A ‖ B ‖ S)` — S itself, not a hash of it |
+//! | M2 (server proof) | `H(A ‖ M1 ‖ S)` |
 //!
-//! Reference: <https://github.com/ProtonMail/go-srp>
+//! Verified against the go-srp test vector (`TestSRPauth`) in the unit tests.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use num_bigint::BigUint;
-use num_traits::Zero;
+use num_bigint::{BigUint, RandBigInt};
+use num_traits::{One, Zero};
 use sha2::{Digest, Sha512};
 
 use crate::{Error, Result};
 
 const GENERATOR: u64 = 2;
+/// Bit length of Proton's SRP modulus.
+const SRP_BITS: u64 = 2048;
 /// All SRP values are padded to this size on the wire (2048 bits).
 const SRP_LEN: usize = 256;
 
 /// SRP client proofs ready to be sent to the server.
 pub struct SrpProof {
-    /// Base64-encoded big-endian client ephemeral A (256 bytes).
+    /// Base64-encoded little-endian client ephemeral A (256 bytes).
     pub client_ephemeral: String,
     /// Base64-encoded client proof M1 (256 bytes).
     pub client_proof: String,
@@ -41,7 +45,7 @@ pub struct SrpProof {
 /// # Arguments
 /// - `bcrypt_output` — Full bcrypt output string as raw bytes
 ///   (from [`super::password::hash_password`]).
-/// - `modulus_bytes` — Raw 256-byte big-endian prime N
+/// - `modulus_bytes` — Raw 256-byte little-endian prime N
 ///   (decoded from the PGP-signed modulus field).
 /// - `server_ephemeral_b64` — Base64-encoded server ephemeral B.
 pub fn generate_srp_proof(
@@ -49,95 +53,116 @@ pub fn generate_srp_proof(
     modulus_bytes: &[u8],
     server_ephemeral_b64: &str,
 ) -> Result<SrpProof> {
+    let n = BigUint::from_bytes_le(modulus_bytes);
+    let n_minus_one = &n - BigUint::one();
+    // Same bounds as go-srp: 2·bitLength < a < N−1, so g^a wraps the modulus.
+    let lower = BigUint::from(SRP_BITS * 2);
+    let mut rng = rand::rngs::OsRng;
+    loop {
+        let secret = rng.gen_biguint_below(&n_minus_one);
+        if secret <= lower {
+            continue;
+        }
+        match generate_srp_proof_with_secret(
+            bcrypt_output,
+            modulus_bytes,
+            server_ephemeral_b64,
+            &secret,
+        ) {
+            // u == 0 is astronomically unlikely; go-srp retries with a new secret.
+            Err(Error::Srp(ref m)) if m == "u = 0" => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Deterministic core of [`generate_srp_proof`] with an explicit client secret `a`.
+///
+/// Exposed for test vectors only; production code must use [`generate_srp_proof`].
+#[doc(hidden)]
+pub fn generate_srp_proof_with_secret(
+    bcrypt_output: &[u8],
+    modulus_bytes: &[u8],
+    server_ephemeral_b64: &str,
+    secret: &BigUint,
+) -> Result<SrpProof> {
     let b_bytes = STANDARD.decode(server_ephemeral_b64)?;
 
-    let n = BigUint::from_bytes_be(modulus_bytes);
-    let b = BigUint::from_bytes_be(&b_bytes);
+    let n = BigUint::from_bytes_le(modulus_bytes);
+    let b = BigUint::from_bytes_le(&b_bytes);
     let g = BigUint::from(GENERATOR);
+    check_params(&n, &b, &g)?;
+    let n_minus_one = &n - BigUint::one();
 
-    if b.is_zero() || b >= n {
-        return Err(Error::Srp("Invalid server ephemeral B".into()));
-    }
-
-    // Pad to SRP_LEN bytes (big-endian) — the canonical form used for both
-    // transmission and hashing.
-    let n_padded = be_padded(&n, SRP_LEN)?;
-    let g_padded = be_padded(&g, SRP_LEN)?;
-    let b_padded = be_padded(&b, SRP_LEN)?;
-
-    // k = expand_hash(g_padded ‖ n_padded)
+    // k = H(g ‖ N) mod N
     let k = {
-        let mut buf = Vec::with_capacity(SRP_LEN * 2);
-        buf.extend_from_slice(&g_padded);
-        buf.extend_from_slice(&n_padded);
-        BigUint::from_bytes_be(&expand_hash(&buf))
+        let mut buf = le_padded(&g, SRP_LEN)?;
+        buf.extend(le_padded(&n, SRP_LEN)?);
+        BigUint::from_bytes_le(&expand_hash(&buf)) % &n
     };
-
-    // Random client secret a (256-bit).
-    let a = random_256bit();
+    if k <= BigUint::one() || k >= n_minus_one {
+        return Err(Error::Srp("SRP multiplier out of bounds".into()));
+    }
 
     // A = g^a mod N
-    let big_a = g.modpow(&a, &n);
-    let a_padded = be_padded(&big_a, SRP_LEN)?;
+    let a_bytes = le_padded(&g.modpow(secret, &n), SRP_LEN)?;
 
-    // u = expand_hash(A_padded ‖ B_padded)
+    // u = H(A ‖ B), B exactly as sent by the server.
     let u = {
-        let mut buf = Vec::with_capacity(SRP_LEN * 2);
-        buf.extend_from_slice(&a_padded);
-        buf.extend_from_slice(&b_padded);
-        BigUint::from_bytes_be(&expand_hash(&buf))
+        let mut buf = a_bytes.clone();
+        buf.extend_from_slice(&b_bytes);
+        BigUint::from_bytes_le(&expand_hash(&buf))
     };
     if u.is_zero() {
-        return Err(Error::Srp("SRP abort: u = 0".into()));
+        return Err(Error::Srp("u = 0".into()));
     }
 
-    // x = expand_hash(bcrypt_output ‖ modulus_bytes)
-    // The bcrypt output already encodes the user's password and salt.
+    // x = H(bcrypt_output ‖ modulus_bytes)
     let x = {
-        let mut buf = Vec::with_capacity(bcrypt_output.len() + modulus_bytes.len());
-        buf.extend_from_slice(bcrypt_output);
+        let mut buf = bcrypt_output.to_vec();
         buf.extend_from_slice(modulus_bytes);
-        BigUint::from_bytes_be(&expand_hash(&buf))
+        BigUint::from_bytes_le(&expand_hash(&buf))
     };
 
-    // S = (B − k·g^x mod N)^(a + u·x) mod N
-    let gx = g.modpow(&x, &n);
-    let kgx = (&k * &gx) % &n;
-    let diff = if b >= kgx {
-        b - &kgx
-    } else {
-        // Modular subtraction: (b − kgx) ≡ (b + N − kgx)  mod N
-        b + &n - kgx
-    };
-    let exp = &a + &u * &x;
-    let big_s = diff.modpow(&exp, &n);
+    // S = (B − k·g^x mod N)^((u·x + a) mod (N−1)) mod N
+    let kgx = (&k * g.modpow(&x, &n)) % &n;
+    let base = ((&b % &n) + &n - kgx) % &n;
+    let exponent = ((&u * &x) % &n_minus_one + secret) % &n_minus_one;
+    let s_bytes = le_padded(&base.modpow(&exponent, &n), SRP_LEN)?;
 
-    // K = expand_hash(S_padded)  — 256-byte session key
-    let big_k: [u8; 256] = expand_hash(&be_padded(&big_s, SRP_LEN)?);
-
-    // M1 = expand_hash(A_padded ‖ B_padded ‖ K)
-    let m1: [u8; 256] = {
-        let mut buf = Vec::with_capacity(SRP_LEN * 3);
-        buf.extend_from_slice(&a_padded);
-        buf.extend_from_slice(&b_padded);
-        buf.extend_from_slice(&big_k);
-        expand_hash(&buf)
-    };
-
-    // M2 = expand_hash(A_padded ‖ M1 ‖ K)
-    let expected_m2: [u8; 256] = {
-        let mut buf = Vec::with_capacity(SRP_LEN * 3);
-        buf.extend_from_slice(&a_padded);
-        buf.extend_from_slice(&m1);
-        buf.extend_from_slice(&big_k);
-        expand_hash(&buf)
-    };
+    // M1 = H(A ‖ B ‖ S)
+    let m1 = expand_hash(&[a_bytes.as_slice(), &b_bytes, &s_bytes].concat());
+    // M2 = H(A ‖ M1 ‖ S)
+    let m2 = expand_hash(&[a_bytes.as_slice(), &m1, &s_bytes].concat());
 
     Ok(SrpProof {
-        client_ephemeral: STANDARD.encode(a_padded),
+        client_ephemeral: STANDARD.encode(&a_bytes),
         client_proof: STANDARD.encode(m1),
-        expected_server_proof: STANDARD.encode(expected_m2),
+        expected_server_proof: STANDARD.encode(m2),
     })
+}
+
+/// Parameter checks from go-srp `checkParams`.
+fn check_params(n: &BigUint, b: &BigUint, g: &BigUint) -> Result<()> {
+    if n.bits() != SRP_BITS {
+        return Err(Error::Srp(format!(
+            "modulus has {} bits, expected {SRP_BITS}",
+            n.bits()
+        )));
+    }
+    // N ≡ 3 (mod 8): odd, (N−1)/2 odd, and 2 is a non-square generator.
+    if (n % 8u32) != BigUint::from(3u32) {
+        return Err(Error::Srp("modulus is not 3 mod 8".into()));
+    }
+    let n_minus_one = n - BigUint::one();
+    if *b <= BigUint::one() || *b >= n_minus_one {
+        return Err(Error::Srp("Invalid server ephemeral B".into()));
+    }
+    // Lucas test with base 2: 2^((N−1)/2) ≡ −1 (mod N).
+    if g.modpow(&(n >> 1u32), n) != n_minus_one {
+        return Err(Error::Srp("modulus is not prime".into()));
+    }
+    Ok(())
 }
 
 /// Strip the PGP signed-message envelope and return the raw modulus bytes.
@@ -187,27 +212,18 @@ pub fn expand_hash(data: &[u8]) -> [u8; 256] {
     out
 }
 
-/// Serialize `n` as big-endian bytes, left-zero-padded to exactly `len` bytes.
+/// Serialize `n` as little-endian bytes, right-zero-padded to exactly `len` bytes.
 ///
 /// Returns an error if `n` does not fit in `len` bytes.
-pub fn be_padded(n: &BigUint, len: usize) -> crate::Result<Vec<u8>> {
-    let raw = n.to_bytes_be();
+pub fn le_padded(n: &BigUint, len: usize) -> crate::Result<Vec<u8>> {
+    let mut raw = n.to_bytes_le();
     if raw.len() > len {
         return Err(crate::Error::Srp(format!(
             "value does not fit in {len} bytes"
         )));
     }
-    let mut out = vec![0u8; len - raw.len()];
-    out.extend_from_slice(&raw);
-    Ok(out)
-}
-
-/// Generate a cryptographically random 256-bit (32-byte) BigUint.
-fn random_256bit() -> BigUint {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    BigUint::from_bytes_be(&bytes)
+    raw.resize(len, 0);
+    Ok(raw)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -253,26 +269,24 @@ mod tests {
         assert_ne!(expand_hash(b"aaa"), expand_hash(b"bbb"));
     }
 
-    // ── be_padded ──────────────────────────────────────────────────────────
+    // ── le_padded ──────────────────────────────────────────────────────────
 
     #[test]
-    fn be_padded_pads_short_value() {
+    fn le_padded_pads_short_value() {
         let n = BigUint::from(2u32);
-        let padded = be_padded(&n, 4).unwrap();
-        assert_eq!(padded, vec![0, 0, 0, 2]);
+        assert_eq!(le_padded(&n, 4).unwrap(), vec![2, 0, 0, 0]);
     }
 
     #[test]
-    fn be_padded_exact_length_unchanged() {
+    fn le_padded_exact_length() {
         let n = BigUint::from(0x0102u32);
-        let padded = be_padded(&n, 2).unwrap();
-        assert_eq!(padded, vec![1, 2]);
+        assert_eq!(le_padded(&n, 2).unwrap(), vec![2, 1]);
     }
 
     #[test]
-    fn be_padded_rejects_overflow() {
+    fn le_padded_rejects_overflow() {
         let n = BigUint::from(256u32);
-        assert!(be_padded(&n, 1).is_err());
+        assert!(le_padded(&n, 1).is_err());
     }
 
     // ── SRP math: round-trip (S_client == S_server) ────────────────────────
@@ -340,43 +354,63 @@ mod tests {
         assert_eq!(bytes, b"hello");
     }
 
-    // ── Full generate_srp_proof smoke test ─────────────────────────────────
+    // ── go-srp reference vector (TestSRPauth) ─────────────────────────────
     //
-    // We cannot reproduce the go-srp test vectors without knowing the exact
-    // 2048-bit modulus used in those tests (it is fetched live from the API).
-    // This test verifies that the function runs without error and returns
-    // correctly-sized, non-empty base64 values.
+    // Modulus, B, salt, credentials and expected proofs are copied from
+    // ProtonMail/go-srp srp_test.go.  The client secret is the first value
+    // drawn by go-srp from math/rand seeded with 42 (as its test does),
+    // extracted by running go-srp itself.
+
+    const GOSRP_MODULUS: &str = "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==";
+    const GOSRP_B: &str = "l13IQSVFBEV0ZZREuRQ4ZgP6OpGiIfIjbSDYQG3Yp39FkT2B/k3n1ZhwqrAdy+qvPPFq/le0b7UDtayoX4aOTJihoRvifas8Hr3icd9nAHqd0TUBbkZkT6Iy6UpzmirCXQtEhvGQIdOLuwvy+vZWh24G2ahBM75dAqwkP961EJMh67/I5PA5hJdQZjdPT5luCyVa7BS1d9ZdmuR0/VCjUOdJbYjgtIH7BQoZs+KacjhUN8gybu+fsycvTK3eC+9mCN2Y6GdsuCMuR3pFB0RF9eKae7cA6RbJfF1bjm0nNfWLXzgKguKBOeF3GEAsnCgK68q82/pq9etiUDizUlUBcA==";
+    const GOSRP_SECRET_LE: &str = "sZJW0Jr9ysC6dIn/J+1va1fjqD8CFsHUDkFE8/1HiUlhEI5lFzhuBSuOgiYjyQU/J15wKeGydFtawi3copbncXAcHKEA2ge2LGlfiC3N2gDhhygQDL79/hJXW0ngw3uu88TG4wztipcWBmJ4WkZDqjyQPO1CihBRp4IbiK6vCxuOx6LPeVV8h6IuzgSsGt0TrI9tVOrrHP5PjD7W6D6EutxM42+9S57ngY50TuWCb57aj+EpGfn0HbQCvHXTYT8IWAebcODLGoQ1hYhMFNbADFulOw2fnwx6YZtCdk2b199Snd0JupI+NNnJCVLyhBRbn+hytEufu5cbv2Sxln+MUw==";
+    const GOSRP_A: &str = "mK+eSMosfZO/Cs5s+vcbjpsN7F8UAObwlKKnCy/z9FpoMRM2PfTe5ywLBgffmLYaapPq7XOxaqaj08kcZLHcM1fIA2JQZZTKPnESN1qAQztJ3/YHMI0op6yBgzx9803OjIznjCD2B3XBSMOHIG4oG0UwocsIX32hiMnYlMMkt8NGrityPlnmEbxpRna3fu9LEZ+v0uo6PjKCrO7+9E3uaMi64HadXBfyx2raBFFwA+yh7FvE7U+hl3AJclEre4d8pmfhMdxXze1soJI8fMuqaa07rY0r0rF5mLLTuqTIGRFkU1qG9loq9+IMsSwgkt1P3ghW63JK7Y6LWdDy0d6cAg==";
+    const GOSRP_M1: &str = "Qb+1+jEqHRqpJ3nEJX2FEj0kXgCIWHngO0eT4R2Idkwke/ceCIUmQa0RfTYU53ybO1AVergtb7N0W/3bathdHT9FAHhy0vDGQDg/yPnuUneqV76NuU+pQHnO83gcjmZjDq/zvRRSD7dtIORRK97xhdR9W9bG5XRGr2c9Zev40YVcXgUiNUG/0zHSKQfEhUpMKxdauKtGC+dZnZzU6xaU0qvulYEsraawurRf0b1VXwohM6KE52Fj5xlS2FWZ3Mg0WIOC5KW5ziI6QirEUDK2pH/Rxvu4HcW9aMuppUmHk9Bm6kdg99o3vl0G7OgmEI7y6iyEYmXqH44XGORJ2sDMxQ==";
+    const GOSRP_M2: &str = "SLCSIClioSAtozauZZzcJuVPyY+MjnxfJSgEe9y6RafgjlPqnhQTZclRKPGsEhxVyWan7PIzhL+frPyZNaE1QaV5zbqz1yf9RXpGyTjZwU3FuVCJpkhp6iiCK3Wd2SemxawFXC06dgAdJ7I3HKvfkXeMANOUUh5ofjnJtXg42OGp4x1lKoFcH+IbB/CvRNQCmRTyhOiBJmZyUFwxHXLT/h+PlD0XSehcyybIIBIsscQ7ZPVPxQw4BqlqoYzTjjXPJxLxeQUQm2g9bPzT+izuR0VOPDtjt+dXrWny90k2nzS0Bs2YvNIqbJn1aQwFZr42p/O1I9n5S3mYtMgGk/7b1g==";
+    /// go-srp `HashPassword(4, "abc123", salt, modulus)` = H(bcrypt ‖ N).
+    const GOSRP_X: &str = "UHwyXL718YTYWiTYh8/LPLSBa7DgezL5QJXZEgzEeeomD0Mf62Zu6qNkQj0z/sDxf3fIGTn0U8gk4jWCBLMnmY5jPwvTX63SyvmWpF6LiMhWvz6bUZh+5z/hGQiI/YdRE4DW+2PXAmnGQJZ1MgTouDnLLavGuvSrC0qzzI37QNUDyAtFWwrXwbNqhpWUa1PQDJ+gHpQjnCXa7dVlpj5TQbDvPEZ9JrA7c37TopINerrBmU/jhcPUFp8EHwsScuRxxDBXIkYBP1gIVTtJSTPLXWKJlrdqNzHuJXxOrpeOiDjuIDFhWK2v/gXbyfwp53ph80VPd3eRPQWpCkO3iqKWUg==";
+
+    fn gosrp_bcrypt() -> Vec<u8> {
+        crate::auth::password::hash_password("abc123", "yKlc5/CvObfoiw==").unwrap()
+    }
 
     #[test]
-    fn generate_srp_proof_returns_valid_structure() {
-        // Minimal synthetic test: use a small (insecure) prime for speed.
-        // Replace with the real 2048-bit Proton modulus for integration tests.
-        // Use p=167 which is a safe prime: 167 = 2*83+1
-        let n = BigUint::from(167u64);
-        let g = BigUint::from(2u64);
-        let modulus_bytes = be_padded(&n, 4).unwrap(); // 4 bytes for the tiny test prime
+    fn hashed_password_matches_go_srp() {
+        let modulus = STANDARD.decode(GOSRP_MODULUS).unwrap();
+        let x = expand_hash(&[gosrp_bcrypt(), modulus].concat());
+        assert_eq!(STANDARD.encode(x), GOSRP_X);
+    }
 
-        // Fake B = g^b mod N for some b
-        let b_val = BigUint::from(13u64);
-        let big_b = g.modpow(&b_val, &n);
-        let b_padded = be_padded(&big_b, 4).unwrap();
-        let server_ephemeral_b64 = base64::engine::general_purpose::STANDARD.encode(&b_padded);
+    #[test]
+    fn srp_proofs_match_go_srp_vector() {
+        let modulus = STANDARD.decode(GOSRP_MODULUS).unwrap();
+        let secret = BigUint::from_bytes_le(&STANDARD.decode(GOSRP_SECRET_LE).unwrap());
+        let proof =
+            generate_srp_proof_with_secret(&gosrp_bcrypt(), &modulus, GOSRP_B, &secret).unwrap();
+        assert_eq!(proof.client_ephemeral, GOSRP_A, "A");
+        assert_eq!(proof.client_proof, GOSRP_M1, "M1");
+        assert_eq!(proof.expected_server_proof, GOSRP_M2, "M2");
+    }
 
-        // Fake bcrypt output (just some bytes; x computation will still be deterministic)
-        let bcrypt_output = b"$2b$10$fakefakefakefakefakefaXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    #[test]
+    fn random_proof_has_valid_shape() {
+        let modulus = STANDARD.decode(GOSRP_MODULUS).unwrap();
+        let proof = generate_srp_proof(&gosrp_bcrypt(), &modulus, GOSRP_B).unwrap();
+        assert_eq!(STANDARD.decode(&proof.client_ephemeral).unwrap().len(), 256);
+        assert_eq!(STANDARD.decode(&proof.client_proof).unwrap().len(), 256);
+        assert_ne!(proof.client_ephemeral, GOSRP_A);
+    }
 
-        let result = generate_srp_proof(bcrypt_output, &modulus_bytes, &server_ephemeral_b64);
-        let proof = result.expect("generate_srp_proof should not error with valid inputs");
+    #[test]
+    fn rejects_out_of_range_server_ephemeral() {
+        let modulus = STANDARD.decode(GOSRP_MODULUS).unwrap();
+        let one = STANDARD.encode(le_padded(&BigUint::one(), 256).unwrap());
+        assert!(generate_srp_proof(&gosrp_bcrypt(), &modulus, &one).is_err());
+    }
 
-        // Outputs must be non-empty base64 strings.
-        assert!(!proof.client_ephemeral.is_empty());
-        assert!(!proof.client_proof.is_empty());
-        assert!(!proof.expected_server_proof.is_empty());
-
-        // M1 and M2 are expand_hash outputs = 256 bytes = 344 base64 chars (with padding).
-        let m1_bytes = STANDARD.decode(&proof.client_proof).unwrap();
-        let m2_bytes = STANDARD.decode(&proof.expected_server_proof).unwrap();
-        assert_eq!(m1_bytes.len(), 256, "M1 must be 256 bytes");
-        assert_eq!(m2_bytes.len(), 256, "M2 must be 256 bytes");
+    #[test]
+    fn rejects_bad_modulus() {
+        let bad = vec![0xffu8; 256];
+        assert!(generate_srp_proof(&gosrp_bcrypt(), &bad, GOSRP_B).is_err());
     }
 }

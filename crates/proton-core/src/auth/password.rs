@@ -70,6 +70,34 @@ pub fn hash_password(password: &str, server_salt_b64: &str) -> Result<Vec<u8>> {
     Ok(normalised.into_bytes())
 }
 
+/// Derive the passphrase that unlocks a Proton private key (user or legacy
+/// address key) from the login password and that key's salt.
+///
+/// Port of go-proton-api `Salts.SaltForKey`: bcrypt (cost 10) with the
+/// 16-byte key salt — no `"proton"` suffix — keeping only the final 31
+/// characters (the hash, without the `$2y$10$<salt>` prefix).
+pub fn mailbox_password(password: &str, key_salt_b64: &str) -> Result<Vec<u8>> {
+    let salt_bytes = STANDARD.decode(key_salt_b64)?;
+    if salt_bytes.len() < 16 {
+        return Err(Error::Auth(format!(
+            "key salt is {} bytes; need 16",
+            salt_bytes.len()
+        )));
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_bytes[..16]);
+    let hashed = bcrypt::hash_with_salt(password, 10, salt)
+        .map_err(|e| Error::Auth(format!("bcrypt failed: {e}")))?
+        .to_string();
+    if hashed.len() != 60 {
+        return Err(Error::Auth(format!(
+            "Unexpected bcrypt output length: {}",
+            hashed.len()
+        )));
+    }
+    Ok(hashed.as_bytes()[60 - 31..].to_vec())
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -153,5 +181,17 @@ mod tests {
             msg.contains("Base64") || msg.contains("base64") || msg.contains("decode"),
             "unexpected error: {msg}"
         );
+    }
+
+    /// Vector produced by go-srp `MailboxPassword("abc123", 00..0f)`.
+    #[test]
+    fn mailbox_password_matches_go_srp() {
+        let got = mailbox_password("abc123", "AAECAwQFBgcICQoLDA0ODw==").unwrap();
+        assert_eq!(got, b"W/2BN2I.XxcPPIkJQpte3ZIV7CbhcpW");
+    }
+
+    #[test]
+    fn mailbox_password_rejects_short_salt() {
+        assert!(mailbox_password("x", "AAEC").is_err());
     }
 }

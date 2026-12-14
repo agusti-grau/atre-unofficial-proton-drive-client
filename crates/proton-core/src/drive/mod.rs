@@ -26,8 +26,9 @@ pub mod keyring;
 use serde::{Deserialize, Serialize};
 
 use crate::api::drive_types::{Link, LinkState, LinkType, VolumeState};
+use crate::api::types::AddressKey;
 use crate::api::ApiClient;
-use crate::drive::keyring::{derive_key_password, DriveKeyring};
+use crate::drive::keyring::{address_key_passphrase, DriveKeyring};
 use crate::{Error, Result};
 
 /// Page size for folder-children requests.
@@ -204,6 +205,33 @@ impl DriveClient {
 
     // ── Decryption helpers ─────────────────────────────────────────────────
 
+    /// Find the address key `address_key_id` and derive its passphrase,
+    /// handling both migrated (token) and legacy accounts.
+    ///
+    /// Returns `(address_key, passphrase, address_email)`.
+    pub async fn unlock_address_key(
+        &self,
+        user_password: &str,
+        address_key_id: &str,
+    ) -> Result<(AddressKey, Vec<u8>, String)> {
+        let addresses = self.api.get_addresses().await?;
+        let salts = self.api.get_key_salts().await?;
+        let user = self.api.get_user().await?;
+
+        let (addr, key) = addresses
+            .iter()
+            .find_map(|a| {
+                a.keys
+                    .iter()
+                    .find(|k| k.id == address_key_id)
+                    .map(|k| (a, k))
+            })
+            .ok_or_else(|| Error::Crypto(format!("address key {address_key_id} not found")))?;
+
+        let pass = address_key_passphrase(user_password, key, &user.keys, &salts)?;
+        Ok((key.clone(), pass, addr.email.clone()))
+    }
+
     /// Build a [`DriveKeyring`] for the user's main share.
     ///
     /// # Arguments
@@ -220,25 +248,9 @@ impl DriveClient {
         // Fetch full share (contains encrypted key + passphrase + address_key_id).
         let share = self.api.get_share(&share_id).await?;
 
-        // Fetch address keys and key salts.
-        let addresses = self.api.get_addresses().await?;
-        let key_salts = self.api.get_key_salts().await?;
-
-        // Locate the specific address key referenced by the share.
-        let address_key = addresses
-            .iter()
-            .flat_map(|a| a.keys.iter())
-            .find(|k| k.id == share.address_key_id)
-            .ok_or_else(|| {
-                Error::Crypto(format!("address key {} not found", share.address_key_id))
-            })?;
-
-        // Derive key password using the key-specific salt.
-        let key_salt = key_salts
-            .iter()
-            .find(|s| s.id == address_key.id)
-            .and_then(|s| s.key_salt.as_deref());
-        let key_password = derive_key_password(user_password, key_salt)?;
+        let (address_key, key_password, _email) = self
+            .unlock_address_key(user_password, &share.address_key_id)
+            .await?;
 
         // Bootstrap: share key → root node key.
         let mut kr = DriveKeyring::new();

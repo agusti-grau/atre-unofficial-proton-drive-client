@@ -23,7 +23,7 @@ use crate::crypto::{
     pgp_encrypt, pgp_sign,
 };
 use crate::db::{JobFields, NodeFields, StateDb};
-use crate::drive::keyring::{derive_key_password, DriveKeyring};
+use crate::drive::keyring::DriveKeyring;
 use crate::drive::{DriveClient, DriveNode};
 use crate::local::{LocalClient, LocalNode};
 use crate::throttle::Throttle;
@@ -1523,32 +1523,11 @@ impl SyncEngine {
         // Get the main share to find which address key to use.
         let (share_id, _) = drive.find_main_share().await?;
         let share = self.api.get_share(&share_id).await?;
+        let (address_key, key_password, email) = drive
+            .unlock_address_key(password, &share.address_key_id)
+            .await?;
 
-        let addresses = self.api.get_addresses().await?;
-        let key_salts = self.api.get_key_salts().await?;
-
-        // Find the address referenced by the share.
-        let addr = addresses
-            .iter()
-            .find(|a| a.keys.iter().any(|k| k.id == share.address_key_id))
-            .ok_or_else(|| Error::Crypto("address not found for share".into()))?;
-        let address_key = addr
-            .keys
-            .iter()
-            .find(|k| k.id == share.address_key_id)
-            .ok_or_else(|| Error::Crypto("address key not found".into()))?;
-
-        let key_salt = key_salts
-            .iter()
-            .find(|s| s.id == address_key.id)
-            .and_then(|s| s.key_salt.as_deref());
-        let key_password = derive_key_password(password, key_salt)
-            .map_err(|e| Error::Crypto(format!("derive key password: {e}")))?;
-
-        Ok((
-            Some((address_key.clone(), key_password)),
-            addr.email.clone(),
-        ))
+        Ok((Some((address_key, key_password)), email))
     }
 }
 

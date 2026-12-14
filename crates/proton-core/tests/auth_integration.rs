@@ -15,11 +15,9 @@
 //! | Expected M1 | see `EXPECTED_M1` below |
 //! | Expected M2 | see `EXPECTED_M2` below |
 //!
-//! **Note:** The modulus N used in those tests is fetched live from Proton's API
-//! and is NOT hardcoded in the go-srp source.  To reproduce the exact M1/M2
-//! values below you would need the specific modulus that was returned to that
-//! test run.  These constants are kept here for reference and will be enabled
-//! once the modulus is obtained.
+//! The modulus IS hardcoded in go-srp (`testModulus`); the exact-vector check
+//! (A, M1, M2 and the hashed password) lives in the unit tests of
+//! `proton_core::auth::srp`.
 //!
 //! ## Running live tests
 //!
@@ -47,11 +45,8 @@ const GOSTRP_SERVER_EPHEMERAL_B64: &str =
      Zs+KacjhUN8gybu+fsycvTK3eC+9mCN2Y6GdsuCMuR3pFB0RF9eKae7cA6RbJfF1bjm0nNfWLXz\
      gKguKBOeF3GEAsnCgK68q82/pq9etiUDizUlUBcA==";
 
-// M1 and M2 from go-srp TestSRPauth — only reproducible with the exact modulus
-// used in that test run (fetched live from API, not hardcoded).
-// Uncomment and fill in once the modulus is known.
-// const GOSTRP_EXPECTED_M1: &str = "Qb+1+jEqHRqpJ3nEJX2FEj0kXg...";
-// const GOSTRP_EXPECTED_M2: &str = "SLCSIClioSAtozauZZzcJuVPyY+M...";
+/// go-srp `testModulus` (little-endian 2048-bit safe prime).
+const GOSTRP_MODULUS_B64: &str = "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==";
 
 // ── expand_hash cross-check ────────────────────────────────────────────────
 
@@ -89,33 +84,25 @@ fn hash_password_shape_for_gostrp_credentials() {
 
 // ── SRP structure tests ────────────────────────────────────────────────────
 
-/// Verify that `generate_srp_proof` produces 256-byte M1 and M2 for the
-/// go-srp test credentials, given a synthetic modulus.
-///
-/// We cannot verify the exact M1/M2 values without the original modulus,
-/// but we can check the output structure.
+/// Verify that `generate_srp_proof` produces 256-byte A, M1 and M2 for the
+/// go-srp test credentials and modulus (random client secret).
 #[test]
 fn srp_proof_structure_with_gostrp_inputs() {
-    // Use a 256-byte synthetic modulus (a known 2048-bit safe prime would be ideal,
-    // but any 256 non-zero bytes serve to verify output shapes).
-    let modulus_bytes = vec![0xffu8; 256];
-
+    let modulus_bytes = STANDARD.decode(GOSTRP_MODULUS_B64).unwrap();
     let bcrypt_out = password::hash_password(GOSTRP_PASSWORD, GOSTRP_SALT_B64).unwrap();
 
-    // Decode B — strip newlines that may be in the const string.
     let b64_clean: String = GOSTRP_SERVER_EPHEMERAL_B64
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    let b_bytes = STANDARD.decode(&b64_clean).unwrap();
-    // Re-encode cleanly for the function.
-    let b_b64 = STANDARD.encode(&b_bytes);
 
-    let proof = srp::generate_srp_proof(&bcrypt_out, &modulus_bytes, &b_b64)
+    let proof = srp::generate_srp_proof(&bcrypt_out, &modulus_bytes, &b64_clean)
         .expect("generate_srp_proof should succeed");
 
+    let a = STANDARD.decode(&proof.client_ephemeral).unwrap();
     let m1 = STANDARD.decode(&proof.client_proof).unwrap();
     let m2 = STANDARD.decode(&proof.expected_server_proof).unwrap();
+    assert_eq!(a.len(), 256, "A must be 256 bytes");
     assert_eq!(m1.len(), 256, "M1 must be 256 bytes");
     assert_eq!(m2.len(), 256, "M2 must be 256 bytes");
     assert_ne!(m1, m2, "M1 and M2 must differ");
